@@ -40,7 +40,7 @@ It is explicitly a one-cycle pilot, not a 3–5-cycle validation.
 - [ ] Review API before ROI/pipeline integration.
 
 ### Phase 3: Aortic integration
-- [ ] Task 7: Add RunStore/ROI input adapter and vectorized ROI events.
+- [x] Task 7: Add RunStore/ROI input adapter and vectorized ROI events.
 - [ ] Task 8: Add outputs, manifest, and opt-in CLI/config wiring.
 - [ ] Task 9: Add synthetic integration tests and documentation.
 

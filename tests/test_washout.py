@@ -4,12 +4,15 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from aorta_pipeline.geometry import ProjectedROI
 from aorta_pipeline.washout import (
     CycleClock,
     Plane,
     assign_particle_age,
     build_residence_episodes,
     detect_crossings,
+    detect_roi_crossings,
+    read_washout_trajectories,
     summarize_regional_age,
     summarize_residence,
 )
@@ -363,3 +366,53 @@ def test_summarize_regional_age_accepts_array_labels():
 
     assert summary["region"].tolist() == ["left", "right"]
     assert summary["n_valid_age"].tolist() == [1, 1]
+
+
+def _box_roi() -> ProjectedROI:
+    polygon = np.array([[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]])
+    return ProjectedROI(xy_polygon=polygon, xz_polygon=polygon, yz_polygon=polygon)
+
+
+def test_read_washout_trajectories_uses_flowtracks_zarr_reader(tmp_path):
+    import zarr
+
+    root = zarr.open_group(str(tmp_path / "run.zarr"), mode="w")
+    group = root.create_group("trajectories")
+    group.create_array("trajid", data=np.array([2, 2, 1, 1], dtype=np.int64))
+    group.create_array("time", data=np.array([2, 3, 1, 2], dtype=np.int64))
+    group.create_array(
+        "pos",
+        data=np.array([[0.2, 0.0, 0.0], [0.3, 0.0, 0.0], [-0.2, 0.0, 0.0], [-0.1, 0.0, 0.0]]),
+    )
+
+    table, info = read_washout_trajectories(tmp_path / "run.zarr")
+
+    assert table["trajid"].tolist() == [1, 1, 2, 2]
+    assert table["time"].tolist() == [1, 2, 2, 3]
+    assert info["reader"] == "flowtracks.io.read_zarr_trajectories"
+    assert info["group"] == "trajectories"
+    assert info["n_tracks"] == 2
+
+
+def test_detect_roi_crossings_interpolates_and_flags_gaps():
+    clock = CycleClock(period_frames=10.0, phase_zero_frame=0.0)
+    table = pd.DataFrame(
+        {
+            "trajid": [1, 1, 1, 1, 2, 2],
+            "time": [0.0, 1.0, 2.0, 3.0, 0.0, 5.0],
+            "x": [-2.0, -0.5, 0.5, 2.0, -2.0, 0.5],
+            "y": 0.0,
+            "z": 0.0,
+        }
+    )
+
+    events, inside = detect_roi_crossings(table, _box_roi(), clock, maximum_gap_frames=2)
+
+    assert inside.tolist() == [False, True, True, False, False, True]
+    assert events["direction"].tolist() == ["entry", "exit", "entry"]
+    np.testing.assert_allclose(events["time"], [2.0 / 3.0, 7.0 / 3.0, 2.0])
+    np.testing.assert_allclose(events["x"], [-1.0, 1.0, -1.0], atol=1e-5)
+    assert events["gap_frames"].tolist() == [1.0, 1.0, 5.0]
+    assert events["gap_exceeds_limit"].tolist() == [False, False, True]
+    assert events["boundary_id"].tolist() == ["roi", "roi", "roi"]
+    assert events["u"].isna().all()

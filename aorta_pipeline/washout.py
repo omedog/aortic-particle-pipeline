@@ -9,10 +9,13 @@ pandas tables.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pandas as pd
+
+from .geometry import ProjectedROI
 
 
 def _scalar_or_array(value: np.ndarray, original: Any):
@@ -633,12 +636,181 @@ def summarize_regional_age(
     return pd.DataFrame(rows)
 
 
+def read_washout_trajectories(
+    path: Path,
+    group: str = "trajectories",
+) -> tuple[pd.DataFrame, dict[str, Any]]:
+    """Read trajectories through Flowtracks for Zarr and the pipeline for tables."""
+    path = Path(path)
+    if not path.exists():
+        raise FileNotFoundError(path)
+
+    if path.suffix.lower() == ".zarr" or (path.is_dir() and (path / "zarr.json").exists()):
+        from flowtracks.io import read_zarr_trajectories
+
+        tracks = read_zarr_trajectories(path, group=group)
+        ids = []
+        times = []
+        positions = []
+        for trajectory in tracks:
+            track_time = np.asarray(trajectory.time(), dtype=float)
+            if len(track_time) == 0:
+                continue
+            times.append(track_time)
+            ids.append(np.full(len(track_time), trajectory.trajid(), dtype=np.int64))
+            positions.append(np.asarray(trajectory.pos(), dtype=float))
+        if positions:
+            pos_all = np.concatenate(positions)
+            table = pd.DataFrame(
+                {
+                    "trajid": np.concatenate(ids),
+                    "time": np.concatenate(times),
+                    "x": pos_all[:, 0],
+                    "y": pos_all[:, 1],
+                    "z": pos_all[:, 2],
+                    "source_type": "measured",
+                }
+            )
+        else:
+            table = pd.DataFrame(columns=["trajid", "time", "x", "y", "z", "source_type"])
+        info = {
+            "reader": "flowtracks.io.read_zarr_trajectories",
+            "group": group,
+            "source_path": str(path.resolve()),
+        }
+    else:
+        from .io import read_trajectories
+
+        table = read_trajectories(path)
+        table["source_type"] = "measured"
+        info = {
+            "reader": "aorta_pipeline.io.read_trajectories",
+            "group": None,
+            "source_path": str(path.resolve()),
+        }
+
+    if not table.empty:
+        info.update(
+            {
+                "n_tracks": int(table["trajid"].nunique()),
+                "n_samples": len(table),
+                "first_frame": float(table["time"].min()),
+                "last_frame": float(table["time"].max()),
+            }
+        )
+    else:
+        info.update({"n_tracks": 0, "n_samples": 0, "first_frame": None, "last_frame": None})
+    return table, info
+
+
+def _empty_roi_events() -> pd.DataFrame:
+    frame = _empty_events()
+    frame["gap_frames"] = pd.Series(dtype="float64")
+    frame["gap_exceeds_limit"] = pd.Series(dtype="bool")
+    return frame
+
+
+def detect_roi_crossings(
+    table: pd.DataFrame,
+    roi: ProjectedROI,
+    clock: CycleClock,
+    maximum_gap_frames: float = 2.0,
+    bisection_iterations: int = 30,
+) -> tuple[pd.DataFrame, np.ndarray]:
+    """Detect projected-ROI entries/exits and return the aligned inside mask."""
+    required = {"trajid", "time", "x", "y", "z"}
+    missing = sorted(required.difference(table.columns))
+    if missing:
+        raise ValueError(f"ROI trajectory table lacks columns: {missing}")
+    if not np.isfinite(float(maximum_gap_frames)) or maximum_gap_frames < 0:
+        raise ValueError("maximum_gap_frames must be finite and non-negative")
+    if int(bisection_iterations) < 1:
+        raise ValueError("bisection_iterations must be positive")
+
+    ids = table["trajid"].to_numpy()
+    times = table["time"].to_numpy(float)
+    positions = table[["x", "y", "z"]].to_numpy(float)
+    n = len(table)
+    if n == 0:
+        return _empty_roi_events(), np.zeros(0, dtype=bool)
+    if not np.isfinite(times).all() or not np.isfinite(positions).all():
+        raise ValueError("ROI trajectory times and positions must be finite")
+    same_track = ids[1:] == ids[:-1]
+    if np.any(same_track & (times[1:] <= times[:-1])):
+        raise ValueError("ROI trajectory rows must be time-ordered within each track")
+    starts = np.r_[0, np.flatnonzero(~same_track) + 1]
+    ends = np.r_[starts[1:], n]
+    if len(starts) != len(np.unique(ids)):
+        raise ValueError("each trajectory id must occupy one contiguous block")
+
+    inside = roi.contains(positions)
+    entry_pairs = np.flatnonzero(same_track & ~inside[:-1] & inside[1:])
+    exit_pairs = np.flatnonzero(same_track & inside[:-1] & ~inside[1:])
+    left = np.sort(np.r_[entry_pairs, exit_pairs])
+    if len(left) == 0:
+        return _empty_roi_events(), inside
+    right = left + 1
+    direction = np.where(np.isin(left, entry_pairs), "entry", "exit")
+
+    lo = np.zeros(len(left), dtype=float)
+    hi = np.ones(len(left), dtype=float)
+    start = positions[left]
+    delta = positions[right] - start
+    for _ in range(int(bisection_iterations)):
+        mid = (lo + hi) / 2.0
+        mid_inside = roi.contains(start + mid[:, None] * delta)
+        entry = direction == "entry"
+        hi = np.where(entry & mid_inside, mid, hi)
+        lo = np.where(entry & ~mid_inside, mid, lo)
+        lo = np.where(~entry & mid_inside, mid, lo)
+        hi = np.where(~entry & ~mid_inside, mid, hi)
+    alpha = (lo + hi) / 2.0
+    event_time = times[left] + alpha * (times[right] - times[left])
+    event_pos = start + alpha[:, None] * delta
+
+    track_last_time = np.empty(n, dtype=float)
+    for start_index, end_index in zip(starts, ends):
+        track_last_time[start_index:end_index] = times[end_index - 1]
+    if "source_type" in table:
+        sources = table["source_type"].to_numpy(dtype=object)
+        event_source = np.where(sources[left] == sources[right], sources[left], "mixed")
+    else:
+        event_source = np.full(len(left), "measured", dtype=object)
+    gap = times[right] - times[left]
+
+    events = pd.DataFrame(
+        {
+            "trajid": ids[left],
+            "boundary_id": "roi",
+            "direction": direction,
+            "time": event_time,
+            "x": event_pos[:, 0],
+            "y": event_pos[:, 1],
+            "z": event_pos[:, 2],
+            "u": np.nan,
+            "v": np.nan,
+            "cycle": clock.cycle_index(event_time),
+            "phase": clock.phase(event_time),
+            "source_type": event_source,
+            "track_last_time": track_last_time[left],
+            "segment_start": left,
+            "segment_end": right,
+            "exact_plane": False,
+            "gap_frames": gap,
+            "gap_exceeds_limit": gap > float(maximum_gap_frames),
+        }
+    )
+    return events, inside
+
+
 __all__ = [
     "CycleClock",
     "Plane",
     "assign_particle_age",
     "build_residence_episodes",
     "detect_crossings",
+    "detect_roi_crossings",
+    "read_washout_trajectories",
     "summarize_regional_age",
     "summarize_residence",
 ]

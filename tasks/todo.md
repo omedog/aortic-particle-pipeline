@@ -28,7 +28,7 @@
 
 ## Phase 3: Aortic integration
 
-- [ ] Task 7: Add RunStore/ROI input adapter and vectorized ROI events.
+- [x] Task 7: Add RunStore/ROI input adapter and vectorized ROI events.
   - Acceptance: reads main RunStore arrays; detects interpolated ROI entry/exit; flags gaps.
   - Verify: synthetic integration tests.
   - Files: `aortic-particle-pipeline/aorta_pipeline/washout.py`, `tests/test_washout.py`.

@@ -25,8 +25,9 @@ aorta-pipeline washout --input TRAJECTORIES --run-dir RUN_DIR --config CONFIG
 ```
 
 - `washout` is opt-in and is not added to `all`.
-- Input supports the existing root-level Zarr/Parquet/CSV contract plus a
-  Flowtracks RunStore subgroup (`trajectories` or `filtered_trajectories`).
+- Zarr input is read through `flowtracks.io.read_zarr_trajectories`, including
+  Flowtracks RunStore subgroups (`trajectories` or `filtered_trajectories`).
+  Parquet/CSV use the existing aortic reader.
 - ROI events use outside→inside entry and inside→outside exit with vectorized
   bisection. Gaps larger than `maximum_crossing_gap_frames` are flagged and not
   silently treated as ordinary one-frame links.
