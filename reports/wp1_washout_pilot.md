@@ -16,11 +16,11 @@
   `0d7eed801f3ab0e0d4f04b8a3c2ff053d0027c1205ce2b9cf3d386649ec4dbdc`
 - Consumed `trajid/time/pos` content hash:
   `9fc33b863bf1b45696857cfbee73089839402761a1552f9e592528fdb32992d6`
-- Runtime: 28.16 s; peak RSS: 2,075,983,872 bytes (about 1.93 GiB)
+- Runtime: 35.28 s; peak RSS: 2,115,993,600 bytes (about 1.97 GiB)
 
 Outputs were written to:
 
-`/private/var/folders/km/nn9gxpqn66x2h2lb33b2ctx40000gn/T/opencode/wp1_washout_pilot_v6/results/washout/`
+`/private/var/folders/km/nn9gxpqn66x2h2lb33b2ctx40000gn/T/opencode/wp1_washout_pilot_v7/results/washout/`
 
 ## Output verification
 
