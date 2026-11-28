@@ -4,7 +4,7 @@
 
 - Input: `/Volumes/Untitled/Users/alex/Downloads/HiDImaging/CompleteTest/wp1/test/res/run.zarr`
 - Trajectory group: `trajectories`
-- Reader: `flowtracks.io.read_zarr_trajectories`
+- Reader: `flowtracks.io.read_zarr_arrays` (lightweight structured-array reader)
 - ROI: `/Volumes/Untitled/Users/alex/Downloads/HiDImaging/CompleteTest/openptv-analysis/params/roi.json`
 - Boundary definition: outside-to-inside entry and inside-to-outside exit through the projected measured ROI
 - Frame rate: 5,000 fps
@@ -14,10 +14,13 @@
 - Age-grid cell size: 2 mm
 - Raw data access: read-only; source hash remained
   `0d7eed801f3ab0e0d4f04b8a3c2ff053d0027c1205ce2b9cf3d386649ec4dbdc`
+- Consumed `trajid/time/pos` content hash:
+  `9fc33b863bf1b45696857cfbee73089839402761a1552f9e592528fdb32992d6`
+- Runtime: 26.34 s; peak RSS: 2,048,589,824 bytes (about 1.91 GiB)
 
 Outputs were written to:
 
-`/private/var/folders/km/nn9gxpqn66x2h2lb33b2ctx40000gn/T/opencode/wp1_washout_pilot/results/washout/`
+`/private/var/folders/km/nn9gxpqn66x2h2lb33b2ctx40000gn/T/opencode/wp1_washout_pilot_v5/results/washout/`
 
 ## Output verification
 
@@ -41,7 +44,10 @@ Independent checks confirmed:
 - exact ages are finite and non-negative;
 - left-censored and outside samples have missing age;
 - age-grid and regional-summary counts match per-particle output;
-- all 24 phase bins contain observed entries.
+- all 24 phase bins contain observed entries;
+- whole-frame phase cross-check against `flowtracks.phasing.phase_of_frame`
+  checked 5,005 frames with zero mismatches;
+- consumed Zarr content hash and resolved subgroup are recorded in the manifest.
 
 ## QC summary
 
@@ -50,19 +56,19 @@ Independent checks confirmed:
 | Trajectory samples | 5,491,039 |
 | Tracking IDs | 91,926 |
 | Samples inside measured ROI | 5,390,284 (98.17%) |
-| Observed ROI entries | 677 |
-| Observed ROI exits | 712 |
-| Completed first-exit episodes | 298 |
+| Observed ROI entries | 682 |
+| Observed ROI exits | 717 |
+| Completed first-exit episodes | 303 |
 | Right-censored episodes | 379 |
-| Episode completion fraction | 44.0% |
-| Median completed `RT/T` | 0.000853 |
-| Completed `RT/T` Q25–Q75 | 0.000379–0.001747 |
+| Episode completion fraction | 44.4% |
+| Median completed `RT/T` | 0.000850 |
+| Completed `RT/T` Q25–Q75 | 0.000376–0.001740 |
 | Maximum completed `RT/T` | 0.0165 |
 | Left-censored tracks | 88,032 |
-| Exact-age samples | 25,472 |
+| Exact-age samples | 25,482 |
 | Exact-age fraction of inside samples | 0.473% |
 | Median exact `age/T` | 0.0222 |
-| Exact `age/T` Q25–Q75 | 0.00494–0.0782 |
+| Exact `age/T` Q25–Q75 | 0.00493–0.0782 |
 | Maximum exact `age/T` | 0.599 |
 | Cycles represented | 0 and partial 1 |
 | Periods covered | 1.168 |
@@ -74,9 +80,10 @@ long-term ventricular washout.
 
 ## Interpretation
 
-The pilot validates the software path from Flowtracks Zarr input through ROI
-events, first-exit episodes, cardiac normalization, per-particle age, regional
-summaries, spatial age grids, VTK export, and provenance.
+The pilot validates the software path from lightweight Flowtracks Zarr array
+input through exact concave-ROI event clipping, first-exit episodes, cardiac
+normalization, per-particle age, chunked regional/grid aggregation, VTK export,
+and content-level provenance.
 
 It does **not** validate the proposed physiological metrics because:
 
