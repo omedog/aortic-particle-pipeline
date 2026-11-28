@@ -355,13 +355,34 @@ def test_summarize_regional_age_counts_and_exact_statistics():
     samples = assign_particle_age(trajid, time, entries, clock)
     samples["region"] = ["a", "a", "a", "b", "b", "b"]
 
-    summary = summarize_regional_age(samples, "region", n_phase_bins=1, chunk_size=2)
+    summary = summarize_regional_age(samples, "region", n_phase_bins=1, chunk_size=1)
+    unchunked = summarize_regional_age(samples, "region", n_phase_bins=1)
+    pd.testing.assert_frame_equal(summary, unchunked)
 
     assert summary["region"].tolist() == ["a", "b"]
     assert summary["n_samples"].tolist() == [3, 3]
+    assert summary["n_particles"].tolist() == [2, 2]
     assert summary["n_left_censored"].tolist() == [0, 2]
     assert summary["n_valid_age"].tolist() == [3, 1]
     np.testing.assert_allclose(summary["age_mean"], [0.2 / 3.0, 0.2])
+
+
+def test_summarize_regional_age_merges_missing_labels_across_chunks():
+    clock = CycleClock(period_frames=10.0)
+    samples = assign_particle_age(
+        np.array([1, 1, 2, 2]),
+        np.array([0.0, 1.0, 0.0, 1.0]),
+        _event_table([]),
+        clock,
+    )
+    labels = np.array([np.nan, None, pd.NA, np.nan], dtype=object)
+
+    summary = summarize_regional_age(samples, labels, n_phase_bins=1, chunk_size=1)
+
+    assert len(summary) == 1
+    assert summary.iloc[0]["n_samples"] == 4
+    assert summary.iloc[0]["n_particles"] == 2
+    assert summary.iloc[0]["n_left_censored"] == 4
 
 
 def test_summarize_regional_age_accepts_array_labels():
@@ -521,6 +542,25 @@ def test_detect_roi_crossings_interpolates_and_flags_gaps():
     assert events["u"].isna().all()
     assert len(result.gaps) == 1
     assert len(np.unique(result.continuity_group)) == 3
+
+
+def test_roi_crossing_near_boundary_uses_float64_geometry():
+    table = pd.DataFrame(
+        {
+            "trajid": [1, 1],
+            "time": [0.0, 1.0],
+            "x": [1.0 - 1e-7, 1.0 + 1e-7],
+            "y": 0.0,
+            "z": 0.0,
+        }
+    )
+
+    result = detect_roi_crossings(table, _box_roi(), CycleClock(period_frames=10.0))
+
+    assert result.inside.tolist() == [True, False]
+    assert result.events["direction"].tolist() == ["exit"]
+    assert result.events.iloc[0]["time"] == pytest.approx(0.5)
+    assert result.events.iloc[0]["x"] == pytest.approx(1.0)
 
 
 def test_concave_roi_detects_multiple_crossings_in_one_segment():
@@ -794,6 +834,35 @@ def test_run_washout_synthetic_outputs_and_manifest(tmp_path):
         ]
     ) == 0
     assert (cli_run / "results" / "washout" / "washout_manifest.json").exists()
+
+
+def test_age_grid_chunking_accumulates_multiple_exact_ages():
+    from aorta_pipeline.washout_integration import _build_age_grid
+
+    table = pd.DataFrame({"x": [0.0, 0.0, 0.0], "y": 0.0, "z": 0.0})
+    samples = pd.DataFrame(
+        {
+            "inside": [True, True, True],
+            "left_censored": [False, False, False],
+            "age_over_t": [0.1, 0.2, 0.3],
+            "phase": [0.0, 0.0, 0.0],
+        }
+    )
+
+    grid, info = _build_age_grid(
+        table,
+        samples,
+        _box_roi(),
+        n_phase_bins=2,
+        grid_config={"cell_size_m": 1.0, "max_cells": [10, 10, 10], "chunk_size": 1},
+    )
+    cell = grid.isel(x=1, y=1, z=1, phase=0)
+
+    assert info["n_grid_valid_age"] == 3
+    assert int(cell["n_samples"]) == 3
+    assert int(cell["n_valid_age"]) == 3
+    assert float(cell["age_mean_over_t"]) == pytest.approx(0.2)
+    assert float(cell["age_std_over_t"]) == pytest.approx(np.std([0.1, 0.2, 0.3]))
 
 
 def test_run_washout_xy_only_roi_uses_trajectory_bounds(tmp_path):

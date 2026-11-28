@@ -649,6 +649,8 @@ def assign_particle_age(
     )
 
 
+_MISSING_REGION_KEY = object()
+
 _REGIONAL_AGE_SUMMARY_COLUMNS = [
     "region",
     "cycle",
@@ -727,10 +729,14 @@ def summarize_regional_age(
         for (region, cycle, phase_index), group in work.groupby(
             ["region", "cycle", "phase_bin"], sort=False, dropna=False
         ):
-            key = (region, int(cycle), int(phase_index))
+            missing = pd.isna(region)
+            is_missing = isinstance(missing, (bool, np.bool_)) and bool(missing)
+            key_region = _MISSING_REGION_KEY if is_missing else region
+            key = (key_region, int(cycle), int(phase_index))
             aggregate = stats.setdefault(
                 key,
                 {
+                    "region": region,
                     "n_samples": 0,
                     "particles": set(),
                     "n_left_censored": 0,
@@ -754,13 +760,13 @@ def summarize_regional_age(
                 aggregate["age_max"] = max(aggregate["age_max"], float(ages.max()))
 
     rows = []
-    for (region, cycle, phase_index), aggregate in stats.items():
+    for (_key_region, cycle, phase_index), aggregate in stats.items():
         count = aggregate["n_valid_age"]
         mean = aggregate["age_sum"] / count if count else np.nan
         variance = aggregate["age_sumsq"] / count - mean**2 if count else np.nan
         rows.append(
             {
-                "region": region,
+                "region": aggregate["region"],
                 "cycle": cycle,
                 "phase_bin": phase_index,
                 "phase_lower": phase_index / n_phase_bins,
@@ -1033,9 +1039,10 @@ def _projection_intersection_mask(
         with np.errstate(divide="ignore", invalid="ignore"):
             t = (relative[:, :, 0] * edge[None, :, 1] - relative[:, :, 1] * edge[None, :, 0]) / denominator
             u = (relative[:, :, 0] * delta[:, None, 1] - relative[:, :, 1] * delta[:, None, 0]) / denominator
-        valid = np.abs(denominator) > 1e-14
-        valid &= (t >= -1e-10) & (t <= 1.0 + 1e-10)
-        valid &= (u >= -1e-10) & (u <= 1.0 + 1e-10)
+        tolerance = 1e-5
+        valid = np.abs(denominator) > 1e-12
+        valid &= (t >= -tolerance) & (t <= 1.0 + tolerance)
+        valid &= (u >= -tolerance) & (u <= 1.0 + tolerance)
         hit[offset:stop] = valid.any(axis=1)
     return hit
 
@@ -1062,7 +1069,7 @@ def detect_roi_crossings(
     n = len(table)
     if n == 0:
         return ROICrossingResult(_empty_roi_events(), np.zeros(0, dtype=bool), np.zeros(0, dtype=np.int32), _empty_gaps())
-    positions = np.empty((n, 3), dtype=np.float32)
+    positions = np.empty((n, 3), dtype=float)
     for column, axis in enumerate("xyz"):
         positions[:, column] = table[axis].to_numpy(float)
     if not np.isfinite(times).all() or not np.isfinite(positions).all():
@@ -1109,8 +1116,8 @@ def detect_roi_crossings(
     for polygon, axes in projections:
         if polygon is None:
             continue
-        start2 = positions[:-1][:, axes]
-        end2 = positions[1:][:, axes]
+        start2 = positions[:-1][:, axes].astype(np.float32)
+        end2 = positions[1:][:, axes].astype(np.float32)
         candidate |= _projection_candidate_mask(start2, end2, polygon, float(edge_cell_size_m))
         paths.append((polygon, axes, PolygonPath(polygon)))
     segment_indices = np.flatnonzero(continuous & candidate)
@@ -1118,8 +1125,8 @@ def detect_roi_crossings(
         edge_hit = np.zeros(len(segment_indices), dtype=bool)
         for polygon, axes, _path in paths:
             edge_hit |= _projection_intersection_mask(
-                positions[segment_indices][:, axes],
-                positions[segment_indices + 1][:, axes],
+                positions[segment_indices][:, axes].astype(np.float32),
+                positions[segment_indices + 1][:, axes].astype(np.float32),
                 polygon,
             )
         segment_indices = segment_indices[edge_hit]
