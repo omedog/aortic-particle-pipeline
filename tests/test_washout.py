@@ -355,7 +355,7 @@ def test_summarize_regional_age_counts_and_exact_statistics():
     samples = assign_particle_age(trajid, time, entries, clock)
     samples["region"] = ["a", "a", "a", "b", "b", "b"]
 
-    summary = summarize_regional_age(samples, "region", n_phase_bins=1)
+    summary = summarize_regional_age(samples, "region", n_phase_bins=1, chunk_size=2)
 
     assert summary["region"].tolist() == ["a", "b"]
     assert summary["n_samples"].tolist() == [3, 3]
@@ -727,7 +727,7 @@ def test_run_washout_synthetic_outputs_and_manifest(tmp_path):
             "trajectory_group": "trajectories",
             "region_name": "measured_roi",
             "roi_edge_cell_size_m": 0.5,
-            "age_grid": {"cell_size_m": 1.0, "max_cells": [10, 10, 10]},
+            "age_grid": {"cell_size_m": 1.0, "max_cells": [10, 10, 10], "chunk_size": 2},
         },
     }
 
