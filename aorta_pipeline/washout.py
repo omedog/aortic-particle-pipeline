@@ -960,6 +960,31 @@ def _projection_candidate_mask(
     return candidate
 
 
+def _projection_intersection_mask(
+    start: np.ndarray,
+    end: np.ndarray,
+    polygon: np.ndarray,
+    chunk_size: int = 2_000,
+) -> np.ndarray:
+    """Vectorized prefilter for segments that meet any polygon edge."""
+    edge_start = polygon
+    edge = np.roll(polygon, -1, axis=0) - edge_start
+    hit = np.zeros(len(start), dtype=bool)
+    for offset in range(0, len(start), chunk_size):
+        stop = min(offset + chunk_size, len(start))
+        delta = end[offset:stop] - start[offset:stop]
+        relative = edge_start[None, :, :] - start[offset:stop, None, :]
+        denominator = delta[:, 0, None] * edge[None, :, 1] - delta[:, 1, None] * edge[None, :, 0]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            t = (relative[:, :, 0] * edge[None, :, 1] - relative[:, :, 1] * edge[None, :, 0]) / denominator
+            u = (relative[:, :, 0] * delta[:, None, 1] - relative[:, :, 1] * delta[:, None, 0]) / denominator
+        valid = np.abs(denominator) > 1e-14
+        valid &= (t >= -1e-10) & (t <= 1.0 + 1e-10)
+        valid &= (u >= -1e-10) & (u <= 1.0 + 1e-10)
+        hit[offset:stop] = valid.any(axis=1)
+    return hit
+
+
 def detect_roi_crossings(
     table: pd.DataFrame,
     roi: ProjectedROI,
@@ -1034,6 +1059,15 @@ def detect_roi_crossings(
         candidate |= _projection_candidate_mask(start2, end2, polygon, float(edge_cell_size_m))
         paths.append((polygon, axes, PolygonPath(polygon)))
     segment_indices = np.flatnonzero(continuous & candidate)
+    if len(segment_indices):
+        edge_hit = np.zeros(len(segment_indices), dtype=bool)
+        for polygon, axes, _path in paths:
+            edge_hit |= _projection_intersection_mask(
+                positions[segment_indices][:, axes],
+                positions[segment_indices + 1][:, axes],
+                polygon,
+            )
+        segment_indices = segment_indices[edge_hit]
 
     records = []
     for segment in segment_indices:
