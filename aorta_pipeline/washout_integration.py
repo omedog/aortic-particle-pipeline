@@ -110,9 +110,8 @@ def _build_age_grid(
     if max_cells.shape != (3,) or np.any(max_cells < 1):
         raise ValueError("washout.age_grid.max_cells must contain three positive integers")
 
-    positions = table[["x", "y", "z"]].to_numpy(float)
-    fallback_lower = positions.min(axis=0)
-    fallback_upper = positions.max(axis=0)
+    fallback_lower = np.asarray([table[axis].min() for axis in "xyz"], dtype=float)
+    fallback_upper = np.asarray([table[axis].max() for axis in "xyz"], dtype=float)
     lower, upper, bounds_source = _roi_bounds(
         roi,
         fallback_lower=fallback_lower,
@@ -126,29 +125,45 @@ def _build_age_grid(
             "increase cell_size_m or max_cells"
         )
     axes = [lower[axis] + (np.arange(shape[axis]) + 0.5) * cell_size for axis in range(3)]
-    indices = np.floor((positions - lower) / cell_size).astype(int)
-    inside = samples["inside"].to_numpy(bool)
-    in_grid = np.all((indices >= 0) & (indices < shape), axis=1)
-    phase = samples["phase"].to_numpy(float)
-    valid = inside & in_grid & np.isfinite(phase)
-    phase_bin = np.floor(phase * n_phase_bins)
-    valid &= (phase_bin >= 0) & (phase_bin < n_phase_bins)
+    chunk_size = int(grid_config.get("chunk_size", 500_000))
+    if chunk_size < 1:
+        raise ValueError("washout.age_grid.chunk_size must be positive")
 
     nx, ny, nz = (int(value) for value in shape)
     size = nx * ny * nz * n_phase_bins
-    selected = np.flatnonzero(valid)
-    flat = ((indices[selected, 0] * ny + indices[selected, 1]) * nz + indices[selected, 2]) * n_phase_bins
-    flat = flat + phase_bin[selected].astype(int)
-
-    count = np.bincount(flat, minlength=size).astype(np.int64)
-    left = samples["left_censored"].to_numpy(bool)
-    left_count = np.bincount(flat[left[selected]], minlength=size).astype(np.int64)
-    age = samples["age_over_t"].to_numpy(float)
-    exact = ~left[selected] & np.isfinite(age[selected])
-    exact_flat = flat[exact]
-    exact_count = np.bincount(exact_flat, minlength=size).astype(np.int64)
-    age_sum = np.bincount(exact_flat, weights=age[selected][exact], minlength=size)
-    age_sumsq = np.bincount(exact_flat, weights=age[selected][exact] ** 2, minlength=size)
+    count = np.zeros(size, dtype=np.int64)
+    left_count = np.zeros(size, dtype=np.int64)
+    exact_count = np.zeros(size, dtype=np.int64)
+    age_sum = np.zeros(size, dtype=float)
+    age_sumsq = np.zeros(size, dtype=float)
+    for start in range(0, len(table), chunk_size):
+        stop = min(start + chunk_size, len(table))
+        block = table.iloc[start:stop]
+        sample_block = samples.iloc[start:stop]
+        positions = np.empty((len(block), 3), dtype=float)
+        for column, axis in enumerate("xyz"):
+            positions[:, column] = block[axis].to_numpy(float)
+        indices = np.floor((positions - lower) / cell_size).astype(np.int32)
+        inside = sample_block["inside"].to_numpy(bool)
+        in_grid = np.all((indices >= 0) & (indices < shape), axis=1)
+        phase = sample_block["phase"].to_numpy(float)
+        valid = inside & in_grid & np.isfinite(phase)
+        phase_bin = np.floor(phase * n_phase_bins)
+        valid &= (phase_bin >= 0) & (phase_bin < n_phase_bins)
+        selected = np.flatnonzero(valid)
+        if len(selected) == 0:
+            continue
+        flat = ((indices[selected, 0] * ny + indices[selected, 1]) * nz + indices[selected, 2]) * n_phase_bins
+        flat = flat + phase_bin[selected].astype(np.int64)
+        left = sample_block["left_censored"].to_numpy(bool)[selected]
+        age = sample_block["age_over_t"].to_numpy(float)[selected]
+        exact = ~left & np.isfinite(age)
+        count += np.bincount(flat, minlength=size)
+        left_count += np.bincount(flat[left], minlength=size)
+        exact_flat = flat[exact]
+        exact_count += np.bincount(exact_flat, minlength=size)
+        age_sum += np.bincount(exact_flat, weights=age[exact], minlength=size)
+        age_sumsq += np.bincount(exact_flat, weights=age[exact] ** 2, minlength=size)
     mean = np.divide(age_sum, exact_count, out=np.full(size, np.nan), where=exact_count > 0)
     variance = np.divide(age_sumsq, exact_count, out=np.full(size, np.nan), where=exact_count > 0) - mean**2
     std = np.sqrt(np.maximum(variance, 0.0))

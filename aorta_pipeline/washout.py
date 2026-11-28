@@ -670,61 +670,112 @@ def summarize_regional_age(
     samples: pd.DataFrame,
     region_id,
     n_phase_bins: int,
+    chunk_size: int = 500_000,
 ) -> pd.DataFrame:
     """Summarize exact global ages of particles currently inside each region."""
     required = {"trajid", "age_over_t", "left_censored", "inside", "cycle", "phase"}
     missing = sorted(required.difference(samples.columns))
     if missing:
         raise ValueError(f"age samples lack columns: {missing}")
-    if int(n_phase_bins) < 1:
-        raise ValueError("n_phase_bins must be positive")
+    if int(n_phase_bins) < 1 or int(chunk_size) < 1:
+        raise ValueError("n_phase_bins and chunk_size must be positive")
     n_phase_bins = int(n_phase_bins)
+    chunk_size = int(chunk_size)
     if samples.empty:
         return pd.DataFrame(columns=_REGIONAL_AGE_SUMMARY_COLUMNS)
 
     if isinstance(region_id, str) and region_id in samples.columns:
-        labels = samples[region_id].to_numpy()
+        labels = None
     else:
         labels = np.asarray(region_id)
         if labels.ndim == 0:
-            labels = np.full(len(samples), labels.item())
-        if labels.ndim != 1 or len(labels) != len(samples):
+            scalar_region = labels.item()
+            labels = None
+        elif labels.ndim == 1 and len(labels) == len(samples):
+            scalar_region = None
+        else:
             raise ValueError("region_id must be a column name or aligned labels")
+    if isinstance(region_id, str) and region_id in samples.columns:
+        scalar_region = None
 
-    work = samples[["trajid", "age_over_t", "left_censored", "inside", "cycle", "phase"]].copy()
-    work["_region"] = labels
-    work["phase_bin"] = np.floor(work["phase"] * n_phase_bins)
-    valid = work["inside"] & np.isfinite(work["phase"])
-    valid &= (work["phase_bin"] >= 0) & (work["phase_bin"] < n_phase_bins)
-    work = work[valid]
-    work["phase_bin"] = work["phase_bin"].astype(int)
-    if work.empty:
-        return pd.DataFrame(columns=_REGIONAL_AGE_SUMMARY_COLUMNS)
+    stats: dict[tuple[Any, int, int], dict[str, Any]] = {}
+    for start in range(0, len(samples), chunk_size):
+        stop = min(start + chunk_size, len(samples))
+        block = samples.iloc[start:stop]
+        phase = block["phase"].to_numpy(float)
+        phase_bin = np.floor(phase * n_phase_bins)
+        valid = block["inside"].to_numpy(bool) & np.isfinite(phase)
+        valid &= (phase_bin >= 0) & (phase_bin < n_phase_bins)
+        if not valid.any():
+            continue
+        if isinstance(region_id, str) and region_id in block.columns:
+            region_values = block[region_id].to_numpy()[valid]
+        elif labels is not None:
+            region_values = labels[start:stop][valid]
+        else:
+            region_values = np.full(int(valid.sum()), scalar_region, dtype=object)
+        work = pd.DataFrame(
+            {
+                "region": region_values,
+                "trajid": block["trajid"].to_numpy()[valid],
+                "age_over_t": block["age_over_t"].to_numpy(float)[valid],
+                "left_censored": block["left_censored"].to_numpy(bool)[valid],
+                "cycle": block["cycle"].to_numpy(np.int64)[valid],
+                "phase_bin": phase_bin[valid].astype(int),
+            }
+        )
+        for (region, cycle, phase_index), group in work.groupby(
+            ["region", "cycle", "phase_bin"], sort=False, dropna=False
+        ):
+            key = (region, int(cycle), int(phase_index))
+            aggregate = stats.setdefault(
+                key,
+                {
+                    "n_samples": 0,
+                    "particles": set(),
+                    "n_left_censored": 0,
+                    "n_valid_age": 0,
+                    "age_sum": 0.0,
+                    "age_sumsq": 0.0,
+                    "age_min": np.inf,
+                    "age_max": -np.inf,
+                },
+            )
+            exact = ~group["left_censored"].to_numpy(bool) & np.isfinite(group["age_over_t"].to_numpy(float))
+            ages = group.loc[exact, "age_over_t"].to_numpy(float)
+            aggregate["n_samples"] += len(group)
+            aggregate["particles"].update(group["trajid"].unique().tolist())
+            aggregate["n_left_censored"] += int(group["left_censored"].sum())
+            aggregate["n_valid_age"] += len(ages)
+            if len(ages):
+                aggregate["age_sum"] += float(ages.sum())
+                aggregate["age_sumsq"] += float(np.square(ages).sum())
+                aggregate["age_min"] = min(aggregate["age_min"], float(ages.min()))
+                aggregate["age_max"] = max(aggregate["age_max"], float(ages.max()))
 
     rows = []
-    for (region, cycle, phase_bin), group in work.groupby(
-        ["_region", "cycle", "phase_bin"], sort=False, dropna=False
-    ):
-        exact = group["inside"] & ~group["left_censored"] & np.isfinite(group["age_over_t"])
-        ages = group.loc[exact, "age_over_t"].to_numpy(float)
+    for (region, cycle, phase_index), aggregate in stats.items():
+        count = aggregate["n_valid_age"]
+        mean = aggregate["age_sum"] / count if count else np.nan
+        variance = aggregate["age_sumsq"] / count - mean**2 if count else np.nan
         rows.append(
             {
                 "region": region,
-                "cycle": int(cycle),
-                "phase_bin": int(phase_bin),
-                "phase_lower": phase_bin / n_phase_bins,
-                "phase_upper": (phase_bin + 1) / n_phase_bins,
-                "n_samples": len(group),
-                "n_particles": int(group["trajid"].nunique()),
-                "n_left_censored": int(group["left_censored"].sum()),
-                "n_valid_age": len(ages),
-                "age_mean": float(np.mean(ages)) if len(ages) else np.nan,
-                "age_std": float(np.std(ages)) if len(ages) else np.nan,
-                "age_min": float(np.min(ages)) if len(ages) else np.nan,
-                "age_max": float(np.max(ages)) if len(ages) else np.nan,
+                "cycle": cycle,
+                "phase_bin": phase_index,
+                "phase_lower": phase_index / n_phase_bins,
+                "phase_upper": (phase_index + 1) / n_phase_bins,
+                "n_samples": aggregate["n_samples"],
+                "n_particles": len(aggregate["particles"]),
+                "n_left_censored": aggregate["n_left_censored"],
+                "n_valid_age": count,
+                "age_mean": mean,
+                "age_std": float(np.sqrt(max(variance, 0.0))) if count else np.nan,
+                "age_min": aggregate["age_min"] if count else np.nan,
+                "age_max": aggregate["age_max"] if count else np.nan,
             }
         )
-    return pd.DataFrame(rows)
+    return pd.DataFrame(rows, columns=_REGIONAL_AGE_SUMMARY_COLUMNS)
 
 
 def _zarr_content_hash(group, chunk_size: int = 250_000) -> str:
@@ -940,8 +991,8 @@ def _projection_candidate_mask(
     cell_size: float,
 ) -> np.ndarray:
     """Flag segments that may meet a polygon boundary using an edge grid."""
-    lower = polygon.min(axis=0)
-    upper = polygon.max(axis=0)
+    lower = polygon.min(axis=0).astype(np.float32)
+    upper = polygon.max(axis=0).astype(np.float32)
     shape = np.maximum(1, np.ceil((upper - lower) / cell_size).astype(int))
     edge_counts = np.zeros(tuple(shape), dtype=np.int16)
     for edge_start, edge_end in zip(polygon, np.roll(polygon, -1, axis=0)):
@@ -971,8 +1022,8 @@ def _projection_intersection_mask(
     chunk_size: int = 2_000,
 ) -> np.ndarray:
     """Vectorized prefilter for segments that meet any polygon edge."""
-    edge_start = polygon
-    edge = np.roll(polygon, -1, axis=0) - edge_start
+    edge_start = polygon.astype(np.float32)
+    edge = np.roll(edge_start, -1, axis=0) - edge_start
     hit = np.zeros(len(start), dtype=bool)
     for offset in range(0, len(start), chunk_size):
         stop = min(offset + chunk_size, len(start))
@@ -1008,10 +1059,12 @@ def detect_roi_crossings(
 
     ids = table["trajid"].to_numpy()
     times = table["time"].to_numpy(float)
-    positions = table[["x", "y", "z"]].to_numpy(float)
     n = len(table)
     if n == 0:
-        return ROICrossingResult(_empty_roi_events(), np.zeros(0, dtype=bool), np.zeros(0, dtype=np.int64), _empty_gaps())
+        return ROICrossingResult(_empty_roi_events(), np.zeros(0, dtype=bool), np.zeros(0, dtype=np.int32), _empty_gaps())
+    positions = np.empty((n, 3), dtype=np.float32)
+    for column, axis in enumerate("xyz"):
+        positions[:, column] = table[axis].to_numpy(float)
     if not np.isfinite(times).all() or not np.isfinite(positions).all():
         raise ValueError("ROI trajectory times and positions must be finite")
     same_track = ids[1:] == ids[:-1]
@@ -1026,12 +1079,10 @@ def detect_roi_crossings(
     long_gap = same_track & (dt > float(maximum_gap_frames))
     new_group = np.zeros(n, dtype=bool)
     new_group[1:] = ~same_track | long_gap
-    continuity_group = np.cumsum(new_group, dtype=np.int64)
+    continuity_group = np.cumsum(new_group, dtype=np.int32)
     group_starts = np.unique(np.r_[0, np.flatnonzero(new_group)])
     group_ends = np.r_[group_starts[1:], n]
-    continuity_last_time = np.empty(n, dtype=float)
-    for start, end in zip(group_starts, group_ends):
-        continuity_last_time[start:end] = times[end - 1]
+    continuity_last_time_values = times[group_ends - 1]
     gaps = _empty_gaps()
     if long_gap.any():
         left = np.flatnonzero(long_gap)
@@ -1104,7 +1155,9 @@ def detect_roi_crossings(
     order = np.lexsort((alpha, event_segment))
     event_segment, alpha, direction = event_segment[order], alpha[order], direction[order]
     event_time = times[event_segment] + alpha * (times[event_segment + 1] - times[event_segment])
-    event_pos = positions[event_segment] + alpha[:, None] * (positions[event_segment + 1] - positions[event_segment])
+    event_pos = (
+        positions[event_segment] + alpha[:, None] * (positions[event_segment + 1] - positions[event_segment])
+    ).astype(float)
 
     keep = np.ones(len(event_time), dtype=bool)
     if len(event_time) > 1:
@@ -1117,9 +1170,9 @@ def detect_roi_crossings(
     event_segment, alpha, direction = event_segment[keep], alpha[keep], direction[keep]
     event_time, event_pos = event_time[keep], event_pos[keep]
 
-    track_last_time = np.empty(n, dtype=float)
-    for start, end in zip(starts, ends):
-        track_last_time[start:end] = times[end - 1]
+    track_last_time_values = times[ends - 1]
+    track_index = np.searchsorted(starts, event_segment, side="right") - 1
+    group_index = np.searchsorted(group_starts, event_segment, side="right") - 1
     if "source_type" in table:
         source_before = table["source_type"].iloc[event_segment].to_numpy(dtype=object)
         source_after = table["source_type"].iloc[event_segment + 1].to_numpy(dtype=object)
@@ -1141,9 +1194,9 @@ def detect_roi_crossings(
             "cycle": clock.cycle_index(event_time),
             "phase": clock.phase(event_time),
             "source_type": event_source,
-            "track_last_time": track_last_time[event_segment],
+            "track_last_time": track_last_time_values[track_index],
             "continuity_group": continuity_group[event_segment],
-            "continuity_last_time": continuity_last_time[event_segment],
+            "continuity_last_time": continuity_last_time_values[group_index],
             "segment_start": event_segment,
             "segment_end": event_segment + 1,
             "exact_plane": False,
