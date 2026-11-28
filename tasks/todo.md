@@ -2,7 +2,7 @@
 
 ## Phase 2: Aortic washout core
 
-- [ ] Task 3: Implement `CycleClock` and `Plane` with focused tests.
+- [x] Task 3: Implement `CycleClock` and `Plane` with focused tests.
   - Acceptance: exact phase/cycle/normalization; validated plane basis.
   - Verify: `PYTHONPATH=../postptv uv run --no-project --with pytest --with numpy --with pandas --with scipy --with pyarrow --with pyvista --with zarr python -m pytest tests/test_washout.py -q -p no:cacheprovider`.
   - Files: `aortic-particle-pipeline/aorta_pipeline/washout.py`, `tests/test_washout.py`.
