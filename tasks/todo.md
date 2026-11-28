@@ -10,7 +10,7 @@
   - Acceptance: interpolated 3D events, direction, provenance, no tangent false positives.
   - Verify: focused tests and Ruff.
   - Files: `aortic-particle-pipeline/aorta_pipeline/washout.py`, `tests/test_washout.py`.
-- [ ] Task 5: Implement first-exit episodes and censor-aware summaries.
+- [x] Task 5: Implement first-exit episodes and censor-aware summaries.
   - Acceptance: exact RT/T, first subsequent exit, finite censored follow-up.
   - Verify: focused tests and Ruff.
   - Files: `aortic-particle-pipeline/aorta_pipeline/washout.py`, `tests/test_washout.py`.

@@ -30,7 +30,7 @@ It is explicitly a one-cycle pilot, not a 3–5-cycle validation.
 ### Phase 2: Aortic washout core
 - [x] Task 3: Implement `CycleClock` and `Plane` with focused tests.
 - [x] Task 4: Implement directed crossing-event extraction with focused tests.
-- [ ] Task 5: Implement first-exit episodes and censor-aware summaries.
+- [x] Task 5: Implement first-exit episodes and censor-aware summaries.
 - [ ] Task 6: Implement global age assignment and regional summaries.
 
 ### Checkpoint: Aortic core

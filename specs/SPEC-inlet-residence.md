@@ -23,7 +23,7 @@ def summarize_residence(episodes, u_bins, phase_bins, v_bins=None):
   `follow_up_over_t=(last_observed_time-entry_time)/T`.
 - Entries without observed domain entry are not manufactured.
 - Summary output includes `n_entries`, `n_completed`, `n_censored`, completed-RT
-  quantiles labeled conditional, and Kaplan–Meier median/RMST where estimable.
+  quantiles labeled conditional, and Kaplan–Meier median where estimable.
 - If inlet-plane coordinates are unavailable, `u/v` remain missing and the
   summary is phase-only.
 

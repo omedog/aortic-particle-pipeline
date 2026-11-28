@@ -252,4 +252,243 @@ def detect_crossings(
     )
 
 
-__all__ = ["CycleClock", "Plane", "detect_crossings"]
+_EPISODE_COLUMNS = [
+    "trajid",
+    "entry_time",
+    "entry_x",
+    "entry_y",
+    "entry_z",
+    "entry_u",
+    "entry_v",
+    "entry_cycle",
+    "entry_phase",
+    "entry_source_type",
+    "entry_exact_plane",
+    "exit_time",
+    "exit_x",
+    "exit_y",
+    "exit_z",
+    "exit_source_type",
+    "exit_exact_plane",
+    "rt_frames",
+    "rt_over_t",
+    "follow_up_frames",
+    "follow_up_over_t",
+    "censored",
+    "censor_reason",
+]
+
+
+def _empty_episodes() -> pd.DataFrame:
+    return pd.DataFrame({name: pd.Series(dtype="float64") for name in _EPISODE_COLUMNS})
+
+
+def _require_event_columns(table: pd.DataFrame, name: str) -> None:
+    required = {"trajid", "time", "x", "y", "z", "track_last_time"}
+    missing = sorted(required.difference(table.columns))
+    if missing:
+        raise ValueError(f"{name} events lack columns: {missing}")
+
+
+def build_residence_episodes(
+    entries: pd.DataFrame,
+    exits: pd.DataFrame,
+    clock: CycleClock,
+    observation_end: float | None = None,
+) -> pd.DataFrame:
+    """Pair each observed entry with its first subsequent exit.
+
+    Unpaired entries are right-censored at the last observed sample or at an
+    explicit observation end. No exit is inferred from track termination.
+    """
+    _require_event_columns(entries, "entry")
+    _require_event_columns(exits, "exit")
+    if observation_end is not None and not np.isfinite(float(observation_end)):
+        raise ValueError("observation_end must be finite")
+    if entries.empty:
+        return _empty_episodes()
+
+    limit = None if observation_end is None else float(observation_end)
+    exit_groups = {}
+    for trajid, group in exits.groupby("trajid", sort=False):
+        ordered = group.sort_values("time", kind="mergesort")
+        if limit is not None:
+            ordered = ordered[ordered["time"] <= limit]
+        exit_groups[trajid] = ordered
+
+    rows = []
+    for entry in entries.sort_values(["trajid", "time"], kind="mergesort").itertuples(index=False):
+        entry_time = float(entry.time)
+        last_track_time = float(entry.track_last_time)
+        if last_track_time < entry_time:
+            raise ValueError("track_last_time cannot precede an entry event")
+        last_observed = last_track_time if limit is None else min(last_track_time, limit)
+        follow_up = max(0.0, last_observed - entry_time)
+
+        group = exit_groups.get(entry.trajid)
+        exit_row = None
+        if group is not None and not group.empty:
+            exit_times = group["time"].to_numpy(float)
+            position = int(np.searchsorted(exit_times, entry_time, side="right"))
+            if position < len(group):
+                exit_row = group.iloc[position]
+
+        censored = exit_row is None
+        if censored:
+            exit_time = np.nan
+            rt_frames = np.nan
+            reason = "observation_end" if limit is not None and limit <= last_track_time else "track_end"
+            exit_x = exit_y = exit_z = np.nan
+            exit_source = ""
+            exit_exact = False
+        else:
+            exit_time = float(exit_row["time"])
+            rt_frames = exit_time - entry_time
+            reason = ""
+            exit_x = float(exit_row["x"])
+            exit_y = float(exit_row["y"])
+            exit_z = float(exit_row["z"])
+            exit_source = str(exit_row.get("source_type", ""))
+            exit_exact = bool(exit_row.get("exact_plane", False))
+            follow_up = rt_frames
+
+        rows.append(
+            {
+                "trajid": entry.trajid,
+                "entry_time": entry_time,
+                "entry_x": float(entry.x),
+                "entry_y": float(entry.y),
+                "entry_z": float(entry.z),
+                "entry_u": float(entry.u) if "u" in entries.columns else np.nan,
+                "entry_v": float(entry.v) if "v" in entries.columns else np.nan,
+                "entry_cycle": int(entry.cycle) if "cycle" in entries.columns else -1,
+                "entry_phase": float(entry.phase) if "phase" in entries.columns else np.nan,
+                "entry_source_type": str(entry.source_type) if "source_type" in entries.columns else "",
+                "entry_exact_plane": bool(entry.exact_plane) if "exact_plane" in entries.columns else False,
+                "exit_time": exit_time,
+                "exit_x": exit_x,
+                "exit_y": exit_y,
+                "exit_z": exit_z,
+                "exit_source_type": exit_source,
+                "exit_exact_plane": exit_exact,
+                "rt_frames": rt_frames,
+                "rt_over_t": clock.normalize(rt_frames),
+                "follow_up_frames": follow_up,
+                "follow_up_over_t": clock.normalize(follow_up),
+                "censored": censored,
+                "censor_reason": reason,
+            }
+        )
+    return pd.DataFrame(rows, columns=_EPISODE_COLUMNS)
+
+
+def _bin_edges(bins, name: str, values: np.ndarray):
+    if bins is None:
+        return None
+    array = np.asarray(bins, dtype=float)
+    if array.ndim == 0:
+        count = int(array)
+        if count < 1:
+            raise ValueError(f"{name} bin count must be positive")
+        finite = values[np.isfinite(values)]
+        lower, upper = (0.0, 1.0) if name == "phase" or len(finite) == 0 else (finite.min(), finite.max())
+        if lower == upper:
+            upper = lower + 1.0
+        array = np.linspace(lower, upper, count + 1)
+    if array.ndim != 1 or len(array) < 2 or not np.isfinite(array).all() or np.any(np.diff(array) <= 0):
+        raise ValueError(f"{name} bins must be finite, strictly increasing edges")
+    return array
+
+
+def _kaplan_meier_median(durations: np.ndarray, events: np.ndarray, period: float) -> float:
+    if len(durations) == 0 or not events.any():
+        return float("nan")
+    survival = 1.0
+    for event_time in np.unique(durations[events]):
+        at_risk = int(np.count_nonzero(durations >= event_time))
+        deaths = int(np.count_nonzero(events & np.isclose(durations, event_time, rtol=0.0, atol=1e-12)))
+        if at_risk == 0 or deaths == 0:
+            continue
+        survival *= 1.0 - deaths / at_risk
+        if survival <= 0.5:
+            return float(event_time / period)
+    return float("nan")
+
+
+def summarize_residence(
+    episodes: pd.DataFrame,
+    u_bins,
+    phase_bins,
+    v_bins=None,
+) -> pd.DataFrame:
+    """Summarize first-exit RT by inlet coordinates and entry-phase bin."""
+    if episodes.empty:
+        return pd.DataFrame()
+    required = {"entry_phase", "rt_frames", "rt_over_t", "follow_up_frames", "follow_up_over_t", "censored"}
+    missing = sorted(required.difference(episodes.columns))
+    if missing:
+        raise ValueError(f"residence episodes lack columns: {missing}")
+
+    phase_edges = _bin_edges(phase_bins, "phase", episodes["entry_phase"].to_numpy(float))
+    u_edges = _bin_edges(u_bins, "u", episodes["entry_u"].to_numpy(float)) if "entry_u" in episodes else None
+    v_edges = _bin_edges(v_bins, "v", episodes["entry_v"].to_numpy(float)) if "entry_v" in episodes else None
+    if u_edges is None and v_edges is not None:
+        raise ValueError("v_bins require u_bins")
+
+    work = episodes.copy()
+    work["phase_bin"] = np.digitize(work["entry_phase"], phase_edges, right=False) - 1
+    valid = (work["phase_bin"] >= 0) & (work["phase_bin"] < len(phase_edges) - 1)
+    group_columns = ["phase_bin"]
+    if u_edges is not None:
+        work["u_bin"] = np.digitize(work["entry_u"], u_edges, right=False) - 1
+        valid &= (work["u_bin"] >= 0) & (work["u_bin"] < len(u_edges) - 1)
+        group_columns.insert(0, "u_bin")
+    if v_edges is not None:
+        work["v_bin"] = np.digitize(work["entry_v"], v_edges, right=False) - 1
+        valid &= (work["v_bin"] >= 0) & (work["v_bin"] < len(v_edges) - 1)
+        group_columns.insert(1, "v_bin")
+    work = work[valid]
+
+    rows = []
+    for keys, group in work.groupby(group_columns, sort=True):
+        if not isinstance(keys, tuple):
+            keys = (keys,)
+        key_map = dict(zip(group_columns, keys))
+        completed = group.loc[~group["censored"], "rt_over_t"].to_numpy(float)
+        durations = np.where(group["censored"], group["follow_up_over_t"], group["rt_over_t"]).astype(float)
+        events = ~group["censored"].to_numpy(bool)
+        row = dict(key_map)
+        row.update(
+            {
+                "n_entries": len(group),
+                "n_completed": int((~group["censored"]).sum()),
+                "n_censored": int(group["censored"].sum()),
+                "completed_mean_over_t": float(np.mean(completed)) if len(completed) else np.nan,
+                "completed_q25_over_t": float(np.quantile(completed, 0.25)) if len(completed) else np.nan,
+                "completed_median_over_t": float(np.quantile(completed, 0.5)) if len(completed) else np.nan,
+                "completed_q75_over_t": float(np.quantile(completed, 0.75)) if len(completed) else np.nan,
+                "followup_median_over_t": float(np.median(group["follow_up_over_t"])),
+                "km_median_over_t": _kaplan_meier_median(durations, events, 1.0),
+            }
+        )
+        row["phase_lower"] = phase_edges[int(key_map["phase_bin"])]
+        row["phase_upper"] = phase_edges[int(key_map["phase_bin"]) + 1]
+        if u_edges is not None:
+            index = int(key_map["u_bin"])
+            row["u_lower"] = u_edges[index]
+            row["u_upper"] = u_edges[index + 1]
+        if v_edges is not None:
+            index = int(key_map["v_bin"])
+            row["v_lower"] = v_edges[index]
+            row["v_upper"] = v_edges[index + 1]
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
+__all__ = [
+    "CycleClock",
+    "Plane",
+    "build_residence_episodes",
+    "detect_crossings",
+    "summarize_residence",
+]

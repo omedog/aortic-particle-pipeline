@@ -1,9 +1,16 @@
 from __future__ import annotations
 
 import numpy as np
+import pandas as pd
 import pytest
 
-from aorta_pipeline.washout import CycleClock, Plane, detect_crossings
+from aorta_pipeline.washout import (
+    CycleClock,
+    Plane,
+    build_residence_episodes,
+    detect_crossings,
+    summarize_residence,
+)
 
 
 def test_cycle_clock_scalar_and_array_phase():
@@ -174,3 +181,123 @@ def test_detect_crossings_rejects_invalid_trajectory_tables(trajid, time, pos):
     plane = Plane(name="boundary", center=np.zeros(3), normal=np.array([1.0, 0.0, 0.0]))
     with pytest.raises(ValueError):
         detect_crossings(trajid, time, pos, plane)
+
+
+def _event_table(rows: list[dict]) -> pd.DataFrame:
+    frame = pd.DataFrame(rows)
+    defaults = {
+        "boundary_id": "roi",
+        "x": 0.0,
+        "y": 0.0,
+        "z": 0.0,
+        "u": np.nan,
+        "v": np.nan,
+        "cycle": 0,
+        "phase": 0.0,
+        "source_type": "measured",
+        "track_last_time": 10.0,
+        "exact_plane": False,
+    }
+    for name, value in defaults.items():
+        if name not in frame:
+            frame[name] = value
+    return frame
+
+
+def test_build_residence_episodes_pairs_first_exit_and_reentry():
+    clock = CycleClock(period_frames=2.0)
+    entries = _event_table(
+        [
+            {"trajid": 1, "time": 1.0},
+            {"trajid": 2, "time": 2.0, "track_last_time": 5.0},
+            {"trajid": 3, "time": 0.0},
+            {"trajid": 3, "time": 3.0},
+        ]
+    )
+    exits = _event_table(
+        [
+            {"trajid": 1, "time": 4.0},
+            {"trajid": 3, "time": 1.0},
+            {"trajid": 3, "time": 6.0},
+        ]
+    )
+
+    episodes = build_residence_episodes(entries, exits, clock)
+
+    assert episodes["trajid"].tolist() == [1, 2, 3, 3]
+    assert episodes["censored"].tolist() == [False, True, False, False]
+    np.testing.assert_allclose(episodes["rt_frames"], [3.0, np.nan, 1.0, 3.0], equal_nan=True)
+    np.testing.assert_allclose(episodes["rt_over_t"], [1.5, np.nan, 0.5, 1.5], equal_nan=True)
+    np.testing.assert_allclose(episodes["follow_up_over_t"], [1.5, 1.5, 0.5, 1.5])
+    assert episodes.iloc[1]["censor_reason"] == "track_end"
+
+
+def test_build_residence_episodes_applies_observation_end():
+    clock = CycleClock(period_frames=2.0)
+    entries = _event_table([{"trajid": 1, "time": 1.0, "track_last_time": 10.0}])
+    exits = _event_table([{"trajid": 1, "time": 8.0}])
+
+    episodes = build_residence_episodes(entries, exits, clock, observation_end=3.0)
+
+    assert bool(episodes.iloc[0]["censored"])
+    assert episodes.iloc[0]["censor_reason"] == "observation_end"
+    assert episodes.iloc[0]["follow_up_frames"] == pytest.approx(2.0)
+    assert np.isnan(episodes.iloc[0]["rt_over_t"])
+
+
+def test_summarize_residence_phase_only_counts_and_kaplan_meier():
+    clock = CycleClock(period_frames=1.0)
+    entries = _event_table(
+        [
+            {"trajid": 1, "time": 0.1, "phase": 0.1},
+            {"trajid": 2, "time": 0.1, "phase": 0.1, "track_last_time": 1.0},
+            {"trajid": 3, "time": 0.1, "phase": 0.1},
+            {"trajid": 4, "time": 0.6, "phase": 0.6},
+        ]
+    )
+    exits = _event_table(
+        [
+            {"trajid": 1, "time": 1.1},
+            {"trajid": 3, "time": 3.1},
+            {"trajid": 4, "time": 4.6},
+        ]
+    )
+    episodes = build_residence_episodes(entries, exits, clock)
+
+    summary = summarize_residence(episodes, u_bins=None, phase_bins=np.array([0.0, 0.5, 1.0]))
+
+    assert summary["n_entries"].tolist() == [3, 1]
+    assert summary["n_completed"].tolist() == [2, 1]
+    assert summary["n_censored"].tolist() == [1, 0]
+    assert summary.iloc[0]["completed_median_over_t"] == pytest.approx(2.0)
+    assert summary.iloc[0]["km_median_over_t"] == pytest.approx(1.0)
+    assert summary.iloc[1]["km_median_over_t"] == pytest.approx(4.0)
+
+
+def test_summarize_residence_groups_by_inlet_and_phase_bins():
+    clock = CycleClock(period_frames=1.0)
+    entries = _event_table(
+        [
+            {"trajid": 1, "time": 0.1, "phase": 0.1, "u": -0.5},
+            {"trajid": 2, "time": 0.1, "phase": 0.1, "u": 0.5},
+            {"trajid": 3, "time": 0.6, "phase": 0.6, "u": -0.5},
+        ]
+    )
+    exits = _event_table(
+        [
+            {"trajid": 1, "time": 1.1},
+            {"trajid": 2, "time": 2.1},
+            {"trajid": 3, "time": 3.6},
+        ]
+    )
+    episodes = build_residence_episodes(entries, exits, clock)
+
+    summary = summarize_residence(
+        episodes,
+        u_bins=np.array([-1.0, 0.0, 1.0]),
+        phase_bins=np.array([0.0, 0.5, 1.0]),
+    )
+
+    assert summary["n_entries"].tolist() == [1, 1, 1]
+    assert summary["u_bin"].tolist() == [0, 0, 1]
+    assert summary["phase_bin"].tolist() == [0, 1, 0]
