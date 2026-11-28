@@ -48,12 +48,12 @@
 
 ## Phase 4: wp1 pilot
 
-- [ ] Task 10: Run one-cycle pilot in a separate output directory.
+- [x] Task 10: Run one-cycle pilot in a separate output directory.
   - Acceptance: raw data unchanged; all outputs and manifest created.
   - Verify: output existence and manifest checks.
-- [ ] Task 11: Verify counts, censoring, phase coverage, and age-grid support.
+- [x] Task 11: Verify counts, censoring, phase coverage, and age-grid support.
   - Acceptance: no impossible negative RT/age; phase bins and left censoring reported.
   - Verify: independent QC script.
-- [ ] Task 12: Write pilot QC report with limitations.
+- [x] Task 12: Write pilot QC report with limitations.
   - Acceptance: states ~1.17 cycles, ROI boundary, no inlet plane, identity/gap caveats.
   - Verify: report matches manifest and output counts.

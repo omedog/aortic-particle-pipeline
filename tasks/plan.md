@@ -50,9 +50,9 @@ It is explicitly a one-cycle pilot, not a 3–5-cycle validation.
 - [x] Ruff passes for changed files.
 
 ### Phase 4: wp1 pilot
-- [ ] Task 10: Run the one-cycle pilot in a separate output directory.
-- [ ] Task 11: Verify counts, censoring, phase coverage, and age-grid support.
-- [ ] Task 12: Write a short pilot QC report with limitations.
+- [x] Task 10: Run the one-cycle pilot in a separate output directory.
+- [x] Task 11: Verify counts, censoring, phase coverage, and age-grid support.
+- [x] Task 12: Write a short pilot QC report with limitations.
 
 ## Risks and mitigations
 
