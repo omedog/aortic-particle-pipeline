@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from dataclasses import asdict
 from datetime import UTC, datetime
@@ -24,7 +25,12 @@ from .washout import (
 )
 
 
-def _roi_bounds(roi: ProjectedROI) -> tuple[np.ndarray, np.ndarray]:
+def _roi_bounds(
+    roi: ProjectedROI,
+    fallback_lower: np.ndarray | None = None,
+    fallback_upper: np.ndarray | None = None,
+    padding: float = 0.0,
+) -> tuple[np.ndarray, np.ndarray, list[str]]:
     lower = np.full(3, np.inf)
     upper = np.full(3, -np.inf)
     projections = (
@@ -38,12 +44,22 @@ def _roi_bounds(roi: ProjectedROI) -> tuple[np.ndarray, np.ndarray]:
         for column, axis in enumerate(axes):
             lower[axis] = min(lower[axis], float(np.min(polygon[:, column])))
             upper[axis] = max(upper[axis], float(np.max(polygon[:, column])))
+    sources = []
+    for axis in range(3):
+        if np.isfinite(lower[axis]) and np.isfinite(upper[axis]):
+            sources.append("roi_polygon")
+            continue
+        if fallback_lower is None or fallback_upper is None:
+            raise ValueError(f"ROI does not constrain axis {axis} and no trajectory bounds were supplied")
+        lower[axis] = float(fallback_lower[axis]) - padding
+        upper[axis] = float(fallback_upper[axis]) + padding
+        sources.append("trajectory_fallback")
     if not np.isfinite(lower).all() or not np.isfinite(upper).all() or np.any(upper <= lower):
-        raise ValueError("ROI polygons do not define finite 3D bounds")
-    return lower, upper
+        raise ValueError("ROI and trajectory bounds do not define finite 3D bounds")
+    return lower, upper, sources
 
 
-def _write_particle_age(path: Path, samples: pd.DataFrame, clock: CycleClock) -> None:
+def _write_particle_age(path: Path, samples: pd.DataFrame, table: pd.DataFrame, clock: CycleClock) -> None:
     import zarr
 
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -52,9 +68,9 @@ def _write_particle_age(path: Path, samples: pd.DataFrame, clock: CycleClock) ->
     arrays = {
         "trajid": samples["trajid"].to_numpy(np.int64),
         "time": samples["time"].to_numpy(float),
-        "x": samples["x"].to_numpy(float),
-        "y": samples["y"].to_numpy(float),
-        "z": samples["z"].to_numpy(float),
+        "x": table["x"].to_numpy(float),
+        "y": table["y"].to_numpy(float),
+        "z": table["z"].to_numpy(float),
         "entry_time_used": samples["entry_time_used"].to_numpy(float),
         "age_over_t": samples["age_over_t"].to_numpy(float),
         "left_censored": samples["left_censored"].to_numpy(bool),
@@ -94,7 +110,15 @@ def _build_age_grid(
     if max_cells.shape != (3,) or np.any(max_cells < 1):
         raise ValueError("washout.age_grid.max_cells must contain three positive integers")
 
-    lower, upper = _roi_bounds(roi)
+    positions = table[["x", "y", "z"]].to_numpy(float)
+    fallback_lower = positions.min(axis=0)
+    fallback_upper = positions.max(axis=0)
+    lower, upper, bounds_source = _roi_bounds(
+        roi,
+        fallback_lower=fallback_lower,
+        fallback_upper=fallback_upper,
+        padding=cell_size,
+    )
     shape = np.maximum(1, np.ceil((upper - lower) / cell_size).astype(int))
     if np.any(shape > max_cells):
         raise ValueError(
@@ -102,7 +126,6 @@ def _build_age_grid(
             "increase cell_size_m or max_cells"
         )
     axes = [lower[axis] + (np.arange(shape[axis]) + 0.5) * cell_size for axis in range(3)]
-    positions = table[["x", "y", "z"]].to_numpy(float)
     indices = np.floor((positions - lower) / cell_size).astype(int)
     inside = samples["inside"].to_numpy(bool)
     in_grid = np.all((indices >= 0) & (indices < shape), axis=1)
@@ -156,10 +179,40 @@ def _build_age_grid(
         "cell_size_m": cell_size,
         "lower_m": lower.tolist(),
         "upper_m": upper.tolist(),
+        "bounds_source": bounds_source,
         "n_grid_samples": int(count.sum()),
         "n_grid_valid_age": int(exact_count.sum()),
     }
     return dataset, info
+
+
+def _phase_crosscheck(table: pd.DataFrame, clock: CycleClock) -> dict[str, Any]:
+    from flowtracks.phasing import phase_of_frame
+
+    frames = np.unique(table["time"].to_numpy(float))
+    integer_frames = np.isclose(frames, np.round(frames), rtol=0.0, atol=1e-9)
+    integer_period = np.isclose(clock.period_frames, round(clock.period_frames), rtol=0.0, atol=1e-9)
+    integer_origin = np.isclose(clock.phase_zero_frame, round(clock.phase_zero_frame), rtol=0.0, atol=1e-9)
+    if not integer_frames.all() or not integer_period or not integer_origin:
+        return {
+            "status": "skipped_non_integer_clock",
+            "helper": "flowtracks.phasing.phase_of_frame",
+            "mismatch_count": None,
+            "max_circular_error": None,
+        }
+    expected = np.asarray(
+        [phase_of_frame(int(frame), round(clock.period_frames), round(clock.phase_zero_frame)) for frame in frames]
+    )
+    actual = np.asarray(clock.phase(frames), dtype=float)
+    circular_error = np.abs((expected - actual + 0.5) % 1.0 - 0.5)
+    mismatches = circular_error > 1e-9
+    return {
+        "status": "ok" if not mismatches.any() else "mismatch",
+        "helper": "flowtracks.phasing.phase_of_frame",
+        "n_frames_checked": len(frames),
+        "mismatch_count": int(mismatches.sum()),
+        "max_circular_error": float(circular_error.max()) if len(circular_error) else 0.0,
+    }
 
 
 def _source_identity(path: Path, input_info: dict[str, Any]) -> dict[str, Any]:
@@ -223,13 +276,14 @@ def run_washout(trajectory_path: Path, run_dir: Path, config: dict) -> dict[str,
     if table.empty:
         raise ValueError("No trajectories found for washout analysis")
 
-    events, inside = detect_roi_crossings(
+    crossing_result = detect_roi_crossings(
         table,
         roi,
         clock,
         maximum_gap_frames=float(settings.get("maximum_crossing_gap_frames", 2.0)),
-        bisection_iterations=int(settings.get("roi_bisection_iterations", 30)),
+        edge_cell_size_m=float(settings.get("roi_edge_cell_size_m", 0.002)),
     )
+    events, inside = crossing_result.events, crossing_result.inside
     entries = events[events["direction"] == "entry"].copy()
     exits = events[events["direction"] == "exit"].copy()
     episodes = build_residence_episodes(entries, exits, clock)
@@ -242,8 +296,8 @@ def run_washout(trajectory_path: Path, run_dir: Path, config: dict) -> dict[str,
         entries,
         clock,
         inside=inside,
+        continuity_group=crossing_result.continuity_group,
     )
-    age_samples[["x", "y", "z"]] = table[["x", "y", "z"]].to_numpy(float)
     region_name = str(settings.get("region_name", "measured_roi"))
     regional_summary = summarize_regional_age(
         age_samples,
@@ -265,7 +319,7 @@ def run_washout(trajectory_path: Path, run_dir: Path, config: dict) -> dict[str,
     episodes.to_parquet(paths["residence_episodes"], index=False)
     residence_summary.to_csv(paths["residence_by_phase"], index=False)
     regional_summary.to_csv(paths["regional_age_summary"], index=False)
-    _write_particle_age(paths["particle_age"], age_samples, clock)
+    _write_particle_age(paths["particle_age"], age_samples, table, clock)
 
     grid_config = settings.get("age_grid", {})
     if not isinstance(grid_config, dict):
@@ -288,21 +342,32 @@ def run_washout(trajectory_path: Path, run_dir: Path, config: dict) -> dict[str,
         units={"age_mean_over_t": "1", "age_std_over_t": "1"},
     )
 
-    lower, upper = _roi_bounds(roi)
+    lower = np.asarray(grid_info["lower_m"], dtype=float)
+    upper = np.asarray(grid_info["upper_m"], dtype=float)
     left_mask = age_samples["left_censored"].to_numpy(bool)
     n_left_tracks = int(age_samples.loc[left_mask, "trajid"].nunique())
     cycles = np.unique(age_samples["cycle"].to_numpy())
     first_frame = float(table["time"].min())
     last_frame = float(table["time"].max())
+    periods_covered = (last_frame - first_frame + 1) / clock.period_frames
     limitations = [
         "Projected ROI boundary is a measured-volume domain, not a validated anatomical ventricle/aorta mask.",
         "No 2-D inlet plane is available; inlet-position stratification is not produced.",
         "Phase zero is acquisition-referenced unless a physiological trigger is supplied.",
         "Track IDs are tracking identities; shared particles and unresolved dropouts may affect particle-level interpretation.",
     ]
-    pilot_context = settings.get("pilot_context")
-    if pilot_context:
-        limitations.append(f"{pilot_context} contains only ~1.17 periods; this is not a 3-5-cycle validation.")
+    if periods_covered < 3.0:
+        context = f" for {settings['pilot_context']}" if settings.get("pilot_context") else ""
+        limitations.append(
+            f"Observed coverage is {periods_covered:.3f} periods{context}; this is not a 3-5-cycle validation."
+        )
+    config_json = json.dumps(settings, sort_keys=True, default=_json_default)
+    config_hash = hashlib.sha256(config_json.encode("utf-8")).hexdigest()
+    virtual_samples = sum(
+        int((table["source_type"] == label).sum())
+        for label in table["source_type"].unique()
+        if "virtual" in str(label)
+    )
 
     manifest_path = output_dir / "washout_manifest.json"
     paths["manifest"] = manifest_path
@@ -315,11 +380,14 @@ def run_washout(trajectory_path: Path, run_dir: Path, config: dict) -> dict[str,
             "roi_sha256": file_sha256(roi_path),
             "roi_lower_m": lower.tolist(),
             "roi_upper_m": upper.tolist(),
+            "bounds_source": grid_info["bounds_source"],
             "inlet_plane_available": False,
             "region_name": region_name,
         },
         "clock": asdict(clock),
         "phase_reference": "acquisition_frame_1" if clock.phase_zero_frame == 1.0 else "configured_frame",
+        "phase_qc": _phase_crosscheck(table, clock),
+        "analysis_config": {"sha256": config_hash, "settings": settings},
         "counts": {
             "n_samples": len(table),
             "n_tracks": int(table["trajid"].nunique()),
@@ -329,15 +397,16 @@ def run_washout(trajectory_path: Path, run_dir: Path, config: dict) -> dict[str,
             "n_episodes": len(episodes),
             "n_completed_episodes": int((~episodes["censored"]).sum()) if len(episodes) else 0,
             "n_censored_episodes": int(episodes["censored"].sum()) if len(episodes) else 0,
+            "n_observation_gap_episodes": int((episodes["censor_reason"] == "observation_gap").sum()) if len(episodes) else 0,
             "n_left_censored_tracks": n_left_tracks,
-            "n_long_gap_events": int(events["gap_exceeds_limit"].sum()) if len(events) else 0,
-            "n_virtual_samples": int(table["source_type"].astype(str).str.contains("virtual").sum()),
+            "n_long_gap_events": len(crossing_result.gaps),
+            "n_virtual_samples": virtual_samples,
         },
         "coverage": {
             "first_frame": first_frame,
             "last_frame": last_frame,
             "frames": int(last_frame - first_frame + 1),
-            "periods_covered": (last_frame - first_frame + 1) / clock.period_frames,
+            "periods_covered": periods_covered,
             "cycles_observed": cycles.tolist(),
         },
         "age_grid": grid_info,

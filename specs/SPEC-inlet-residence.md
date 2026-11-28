@@ -20,12 +20,16 @@ def summarize_residence(episodes, u_bins, phase_bins, v_bins=None):
 - Completed episode: `rt_frames = exit_time - entry_time`,
   `rt_over_t = rt_frames / T`, `censored=False`.
 - Uncompleted episode: `rt_over_t=NaN`, `censored=True`, and
-  `follow_up_over_t=(last_observed_time-entry_time)/T`.
+  `follow_up_over_t=(last_contiguous_observation-entry_time)/T`.
+- Excessive trajectory gaps break continuity and censor open episodes with
+  `censor_reason="observation_gap"`.
+- Entries after an explicit observation end are excluded.
 - Entries without observed domain entry are not manufactured.
 - Summary output includes `n_entries`, `n_completed`, `n_censored`, completed-RT
   quantiles labeled conditional, and Kaplan–Meier median where estimable.
 - If inlet-plane coordinates are unavailable, `u/v` remain missing and the
   summary is phase-only.
+- Empty inputs return a typed zero-row summary with stable CSV columns.
 
 ## Project structure
 

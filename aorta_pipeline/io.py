@@ -7,7 +7,6 @@ from xml.sax.saxutils import escape
 import numpy as np
 import pandas as pd
 
-
 POINT_COLUMNS = ["trajid", "time", "x", "y", "z"]
 VELOCITY_COLUMNS = ["vx_fd", "vy_fd", "vz_fd", "speed_fd"]
 
@@ -20,7 +19,7 @@ def file_sha256(path: Path, block_size: int = 8 * 1024 * 1024) -> str:
     return digest.hexdigest()
 
 
-def read_trajectories(path: Path) -> pd.DataFrame:
+def read_trajectories(path: Path, extra_columns: tuple[str, ...] = ()) -> pd.DataFrame:
     """Read raw Zarr, Parquet, or CSV trajectories into one canonical table."""
     path = Path(path)
     if not path.exists():
@@ -51,7 +50,8 @@ def read_trajectories(path: Path) -> pd.DataFrame:
     missing = [c for c in POINT_COLUMNS if c not in source]
     if missing:
         raise ValueError(f"Trajectory input lacks columns: {missing}")
-    out = source[POINT_COLUMNS].copy()
+    columns = POINT_COLUMNS + [name for name in extra_columns if name in source and name not in POINT_COLUMNS]
+    out = source[columns].copy()
     out["trajid"] = out["trajid"].astype(np.int64)
     out["time"] = out["time"].astype(np.int64)
     out[["x", "y", "z"]] = out[["x", "y", "z"]].astype(np.float64)

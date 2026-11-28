@@ -144,7 +144,7 @@ Minimal settings override:
     "phase_bins": 24,
     "trajectory_group": "trajectories",
     "region_name": "measured_roi",
-    "roi_bisection_iterations": 30,
+    "roi_edge_cell_size_m": 0.002,
     "age_grid": {
       "cell_size_m": 0.002,
       "max_cells": [80, 80, 60]
@@ -153,10 +153,13 @@ Minimal settings override:
 }
 ```
 
-Zarr input is read with `flowtracks.io.read_zarr_trajectories`; Parquet and CSV
-use the pipeline's existing reader. The stage detects outside-to-inside ROI
-entries and inside-to-outside exits, preserving fractional event times and
-flagging long trajectory gaps.
+Zarr input is read with `flowtracks.io.read_zarr_trajectories` after explicit
+subgroup preflight; the manifest hashes the consumed arrays and records the
+resolved source. Parquet and CSV use the pipeline's existing reader and retain
+supplied `source_type` labels. The stage detects all outside-to-inside ROI
+entries and inside-to-outside exits, including multiple crossings in concave
+ROIs, while preserving fractional event times. Long trajectory gaps break
+analytical continuity and are recorded in QC.
 
 Outputs under `RUN_DIR/results/washout/`:
 
@@ -174,7 +177,9 @@ global time since the most recent domain entry, normalized by `T`; it is not
 reset when particles move between subregions. Particles already inside when
 recording starts are flagged as left-censored and are not assigned age zero.
 Tracks that end inside the ROI are right-censored rather than treated as
-exits.
+exits. Excessive gaps break continuity and censor open episodes at the last
+contiguous observation. Whole-frame phase is cross-checked against
+`flowtracks.phasing.phase_of_frame`.
 
 The current `CompleteTest/wp1` pilot uses the measured ROI boundary and
 acquisition frame 1 as phase zero. It has no validated 2-D inlet plane, so it

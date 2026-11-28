@@ -19,10 +19,15 @@ def summarize_regional_age(samples, region_id, n_phase_bins):
 - `age_over_t=(time-entry_time)/T`; re-entry resets age.
 - Inside samples before the first observed entry are `NaN` and
   `left_censored=True`.
+- Excessive gaps start a new continuity group; age remains unknown until a new
+  observed entry in that group.
 - Outside samples are excluded from regional statistics.
+- `n_particles` counts all unique inside tracking IDs, including left-censored
+  particles; only age statistics require exact age.
 - Summary variables: `n_samples`, `n_particles`, `n_left_censored`,
   `age_mean`, `age_std`, `age_min`, `age_max`.
 - Region identifiers are arbitrary hashable labels supplied by the caller.
+- Empty inputs return a typed zero-row summary with stable CSV columns.
 
 ## Project structure
 

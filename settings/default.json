@@ -84,7 +84,7 @@
     "trajectory_group": "trajectories",
     "region_name": "measured_roi",
     "pilot_context": null,
-    "roi_bisection_iterations": 30,
+    "roi_edge_cell_size_m": 0.002,
     "age_grid": {
       "cell_size_m": 0.002,
       "max_cells": [80, 80, 60]

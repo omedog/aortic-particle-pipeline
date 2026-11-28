@@ -8,12 +8,15 @@ pandas tables.
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pandas as pd
+from matplotlib.path import Path as PolygonPath
 
 from .geometry import ProjectedROI
 
@@ -267,6 +270,7 @@ _EPISODE_COLUMNS = [
     "entry_phase",
     "entry_source_type",
     "entry_exact_plane",
+    "entry_continuity_group",
     "exit_time",
     "exit_x",
     "exit_y",
@@ -312,23 +316,38 @@ def build_residence_episodes(
         return _empty_episodes()
 
     limit = None if observation_end is None else float(observation_end)
+    has_groups = "continuity_group" in entries.columns
+    if has_groups != ("continuity_group" in exits.columns):
+        raise ValueError("entry and exit events must both include continuity_group")
+    selected_entries = entries
+    if limit is not None:
+        selected_entries = entries[entries["time"] <= limit]
+    if selected_entries.empty:
+        return _empty_episodes()
+
     exit_groups = {}
-    for trajid, group in exits.groupby("trajid", sort=False):
+    if has_groups:
+        grouped_exits = exits.groupby(["trajid", "continuity_group"], sort=False)
+    else:
+        grouped_exits = exits.groupby("trajid", sort=False)
+    for key, group in grouped_exits:
         ordered = group.sort_values("time", kind="mergesort")
         if limit is not None:
             ordered = ordered[ordered["time"] <= limit]
-        exit_groups[trajid] = ordered
+        exit_groups[key] = ordered
 
     rows = []
-    for entry in entries.sort_values(["trajid", "time"], kind="mergesort").itertuples(index=False):
+    for entry in selected_entries.sort_values(["trajid", "time"], kind="mergesort").itertuples(index=False):
         entry_time = float(entry.time)
         last_track_time = float(entry.track_last_time)
-        if last_track_time < entry_time:
-            raise ValueError("track_last_time cannot precede an entry event")
-        last_observed = last_track_time if limit is None else min(last_track_time, limit)
+        continuity_last = float(entry.continuity_last_time) if has_groups else last_track_time
+        if last_track_time < entry_time or continuity_last < entry_time:
+            raise ValueError("last observed time cannot precede an entry event")
+        last_observed = continuity_last if limit is None else min(continuity_last, limit)
         follow_up = max(0.0, last_observed - entry_time)
 
-        group = exit_groups.get(entry.trajid)
+        key = (entry.trajid, entry.continuity_group) if has_groups else entry.trajid
+        group = exit_groups.get(key)
         exit_row = None
         if group is not None and not group.empty:
             exit_times = group["time"].to_numpy(float)
@@ -340,7 +359,12 @@ def build_residence_episodes(
         if censored:
             exit_time = np.nan
             rt_frames = np.nan
-            reason = "observation_end" if limit is not None and limit <= last_track_time else "track_end"
+            if limit is not None and limit <= continuity_last:
+                reason = "observation_end"
+            elif continuity_last < last_track_time:
+                reason = "observation_gap"
+            else:
+                reason = "track_end"
             exit_x = exit_y = exit_z = np.nan
             exit_source = ""
             exit_exact = False
@@ -368,6 +392,7 @@ def build_residence_episodes(
                 "entry_phase": float(entry.phase) if "phase" in entries.columns else np.nan,
                 "entry_source_type": str(entry.source_type) if "source_type" in entries.columns else "",
                 "entry_exact_plane": bool(entry.exact_plane) if "exact_plane" in entries.columns else False,
+                "entry_continuity_group": int(entry.continuity_group) if has_groups else -1,
                 "exit_time": exit_time,
                 "exit_x": exit_x,
                 "exit_y": exit_y,
@@ -406,16 +431,49 @@ def _bin_edges(bins, name: str, values: np.ndarray):
 def _kaplan_meier_median(durations: np.ndarray, events: np.ndarray, period: float) -> float:
     if len(durations) == 0 or not events.any():
         return float("nan")
+    order = np.argsort(durations, kind="mergesort")
+    ordered = durations[order]
+    ordered_events = events[order]
     survival = 1.0
-    for event_time in np.unique(durations[events]):
-        at_risk = int(np.count_nonzero(durations >= event_time))
-        deaths = int(np.count_nonzero(events & np.isclose(durations, event_time, rtol=0.0, atol=1e-12)))
-        if at_risk == 0 or deaths == 0:
-            continue
-        survival *= 1.0 - deaths / at_risk
-        if survival <= 0.5:
-            return float(event_time / period)
+    at_risk = len(ordered)
+    index = 0
+    while index < len(ordered):
+        event_time = ordered[index]
+        stop = index + 1
+        while stop < len(ordered) and np.isclose(
+            ordered[stop], event_time, rtol=0.0, atol=1e-12
+        ):
+            stop += 1
+        deaths = int(ordered_events[index:stop].sum())
+        if deaths:
+            survival *= 1.0 - deaths / at_risk
+            if survival <= 0.5:
+                return float(event_time / period)
+        at_risk -= stop - index
+        index = stop
     return float("nan")
+
+
+_RESIDENCE_SUMMARY_COLUMNS = [
+    "u_bin",
+    "v_bin",
+    "phase_bin",
+    "n_entries",
+    "n_completed",
+    "n_censored",
+    "completed_mean_over_t",
+    "completed_q25_over_t",
+    "completed_median_over_t",
+    "completed_q75_over_t",
+    "followup_median_over_t",
+    "km_median_over_t",
+    "phase_lower",
+    "phase_upper",
+    "u_lower",
+    "u_upper",
+    "v_lower",
+    "v_upper",
+]
 
 
 def summarize_residence(
@@ -426,7 +484,7 @@ def summarize_residence(
 ) -> pd.DataFrame:
     """Summarize first-exit RT by inlet coordinates and entry-phase bin."""
     if episodes.empty:
-        return pd.DataFrame()
+        return pd.DataFrame(columns=_RESIDENCE_SUMMARY_COLUMNS)
     required = {"entry_phase", "rt_frames", "rt_over_t", "follow_up_frames", "follow_up_over_t", "censored"}
     missing = sorted(required.difference(episodes.columns))
     if missing:
@@ -510,6 +568,7 @@ def assign_particle_age(
     entries: pd.DataFrame,
     clock: CycleClock,
     inside=None,
+    continuity_group=None,
 ) -> pd.DataFrame:
     """Assign global age since the most recent observed domain entry."""
     ids = np.asarray(trajid)
@@ -529,6 +588,14 @@ def assign_particle_age(
         inside_mask = np.asarray(inside, dtype=bool)
         if inside_mask.ndim != 1 or len(inside_mask) != n:
             raise ValueError("inside must be a boolean mask aligned with samples")
+    if continuity_group is None:
+        groups = np.zeros(n, dtype=np.int64)
+    else:
+        groups = np.asarray(continuity_group, dtype=np.int64)
+        if groups.ndim != 1 or len(groups) != n:
+            raise ValueError("continuity_group must be aligned with samples")
+        if "continuity_group" not in entries.columns:
+            raise ValueError("entry events require continuity_group when sample groups are supplied")
 
     same_track = ids[1:] == ids[:-1]
     if np.any(same_track & (times[1:] <= times[:-1])):
@@ -538,25 +605,32 @@ def assign_particle_age(
     if len(starts) != len(np.unique(ids)):
         raise ValueError("each trajectory id must occupy one contiguous block")
 
-    entry_groups = {
-        key: group.sort_values("time", kind="mergesort")["time"].to_numpy(float)
-        for key, group in entries.groupby("trajid", sort=False)
-    }
+    entry_groups = {}
+    for track_id, group in entries.groupby("trajid", sort=False):
+        ordered = group.sort_values("time", kind="mergesort")
+        if continuity_group is None:
+            entry_groups[(track_id, 0)] = ordered["time"].to_numpy(float)
+        else:
+            for group_id, subgroup in ordered.groupby("continuity_group", sort=False):
+                entry_groups[(track_id, int(group_id))] = subgroup["time"].to_numpy(float)
     entry_used = np.full(n, np.nan, dtype=float)
     age = np.full(n, np.nan, dtype=float)
     for start, end in zip(starts, ends):
-        entry_times = entry_groups.get(ids[start])
-        if entry_times is None or len(entry_times) == 0:
-            continue
-        positions = np.searchsorted(entry_times, times[start:end], side="right") - 1
-        valid = positions >= 0
-        local_indices = np.flatnonzero(valid)
-        if len(local_indices) == 0:
-            continue
-        selected = entry_times[positions[valid]]
-        rows = start + local_indices
-        entry_used[rows] = selected
-        age[rows] = clock.normalize(times[rows] - selected)
+        sample_groups = groups[start:end]
+        for group_id in np.unique(sample_groups):
+            entry_times = entry_groups.get((ids[start], int(group_id)))
+            if entry_times is None or len(entry_times) == 0:
+                continue
+            local_rows = np.flatnonzero(sample_groups == group_id)
+            positions = np.searchsorted(entry_times, times[start + local_rows], side="right") - 1
+            valid = positions >= 0
+            local_rows = local_rows[valid]
+            if len(local_rows) == 0:
+                continue
+            selected = entry_times[positions[valid]]
+            rows = start + local_rows
+            entry_used[rows] = selected
+            age[rows] = clock.normalize(times[rows] - selected)
 
     left_censored = inside_mask & ~np.isfinite(entry_used)
     entry_used[~inside_mask] = np.nan
@@ -575,6 +649,23 @@ def assign_particle_age(
     )
 
 
+_REGIONAL_AGE_SUMMARY_COLUMNS = [
+    "region",
+    "cycle",
+    "phase_bin",
+    "phase_lower",
+    "phase_upper",
+    "n_samples",
+    "n_particles",
+    "n_left_censored",
+    "n_valid_age",
+    "age_mean",
+    "age_std",
+    "age_min",
+    "age_max",
+]
+
+
 def summarize_regional_age(
     samples: pd.DataFrame,
     region_id,
@@ -589,7 +680,7 @@ def summarize_regional_age(
         raise ValueError("n_phase_bins must be positive")
     n_phase_bins = int(n_phase_bins)
     if samples.empty:
-        return pd.DataFrame()
+        return pd.DataFrame(columns=_REGIONAL_AGE_SUMMARY_COLUMNS)
 
     if isinstance(region_id, str) and region_id in samples.columns:
         labels = samples[region_id].to_numpy()
@@ -600,7 +691,7 @@ def summarize_regional_age(
         if labels.ndim != 1 or len(labels) != len(samples):
             raise ValueError("region_id must be a column name or aligned labels")
 
-    work = samples.copy()
+    work = samples[["trajid", "age_over_t", "left_censored", "inside", "cycle", "phase"]].copy()
     work["_region"] = labels
     work["phase_bin"] = np.floor(work["phase"] * n_phase_bins)
     valid = work["inside"] & np.isfinite(work["phase"])
@@ -608,7 +699,7 @@ def summarize_regional_age(
     work = work[valid]
     work["phase_bin"] = work["phase_bin"].astype(int)
     if work.empty:
-        return pd.DataFrame()
+        return pd.DataFrame(columns=_REGIONAL_AGE_SUMMARY_COLUMNS)
 
     rows = []
     for (region, cycle, phase_bin), group in work.groupby(
@@ -624,7 +715,7 @@ def summarize_regional_age(
                 "phase_lower": phase_bin / n_phase_bins,
                 "phase_upper": (phase_bin + 1) / n_phase_bins,
                 "n_samples": len(group),
-                "n_particles": int(group.loc[exact, "trajid"].nunique()),
+                "n_particles": int(group["trajid"].nunique()),
                 "n_left_censored": int(group["left_censored"].sum()),
                 "n_valid_age": len(ages),
                 "age_mean": float(np.mean(ages)) if len(ages) else np.nan,
@@ -634,6 +725,19 @@ def summarize_regional_age(
             }
         )
     return pd.DataFrame(rows)
+
+
+def _zarr_content_hash(group, chunk_size: int = 250_000) -> str:
+    digest = hashlib.sha256()
+    for name in ("trajid", "time", "pos"):
+        array = group[name]
+        digest.update(name.encode("utf-8"))
+        digest.update(str(tuple(array.shape)).encode("ascii"))
+        digest.update(str(array.dtype).encode("ascii"))
+        for start in range(0, array.shape[0], chunk_size):
+            stop = min(start + chunk_size, array.shape[0])
+            digest.update(np.ascontiguousarray(array[start:stop]).tobytes())
+    return digest.hexdigest()
 
 
 def read_washout_trajectories(
@@ -646,46 +750,82 @@ def read_washout_trajectories(
         raise FileNotFoundError(path)
 
     if path.suffix.lower() == ".zarr" or (path.is_dir() and (path / "zarr.json").exists()):
+        import zarr
         from flowtracks.io import read_zarr_trajectories
 
+        root = zarr.open_group(str(path), mode="r")
+        if group in root:
+            target = root[group]
+            resolved_group = group
+        elif group == "trajectories" and "trajid" in root:
+            target = root
+            resolved_group = "root"
+        else:
+            raise ValueError(
+                f"Requested Zarr group {group!r} is absent; available groups: {sorted(root.keys())}"
+            )
+        if "linkage" in root and len(list(root["linkage"].keys())) > 0:
+            raise ValueError(
+                "Flowtracks reads tracker linkage instead of the requested trajectory subgroup when "
+                "linkage is present; use a structured-only store or add explicit linkage support"
+            )
+        required = {"trajid", "time", "pos"}
+        missing = sorted(required.difference(target.keys()))
+        if missing:
+            raise ValueError(f"Resolved Zarr source {resolved_group!r} lacks arrays: {missing}")
+        content_hash = _zarr_content_hash(target)
+
         tracks = read_zarr_trajectories(path, group=group)
-        ids = []
-        times = []
-        positions = []
+        total = sum(len(trajectory.time()) for trajectory in tracks)
+        ids = np.empty(total, dtype=np.int64)
+        times = np.empty(total, dtype=float)
+        pos_all = np.empty((total, 3), dtype=float)
+        offset = 0
         for trajectory in tracks:
             track_time = np.asarray(trajectory.time(), dtype=float)
-            if len(track_time) == 0:
+            count = len(track_time)
+            if count == 0:
                 continue
-            times.append(track_time)
-            ids.append(np.full(len(track_time), trajectory.trajid(), dtype=np.int64))
-            positions.append(np.asarray(trajectory.pos(), dtype=float))
-        if positions:
-            pos_all = np.concatenate(positions)
+            stop = offset + count
+            ids[offset:stop] = trajectory.trajid()
+            times[offset:stop] = track_time
+            pos_all[offset:stop] = np.asarray(trajectory.pos(), dtype=float)
+            offset = stop
+        del tracks
+        if total:
             table = pd.DataFrame(
                 {
-                    "trajid": np.concatenate(ids),
-                    "time": np.concatenate(times),
+                    "trajid": ids,
+                    "time": times,
                     "x": pos_all[:, 0],
                     "y": pos_all[:, 1],
                     "z": pos_all[:, 2],
                     "source_type": "measured",
                 }
             )
+            table["source_type"] = table["source_type"].astype("category")
         else:
             table = pd.DataFrame(columns=["trajid", "time", "x", "y", "z", "source_type"])
         info = {
             "reader": "flowtracks.io.read_zarr_trajectories",
-            "group": group,
+            "requested_group": group,
+            "resolved_group": resolved_group,
+            "resolved_source": f"{path.resolve()}#{resolved_group}",
+            "content_hash": content_hash,
             "source_path": str(path.resolve()),
         }
     else:
         from .io import read_trajectories
 
-        table = read_trajectories(path)
-        table["source_type"] = "measured"
+        table = read_trajectories(path, extra_columns=("source_type",))
+        if "source_type" not in table:
+            table["source_type"] = "measured"
+        table["source_type"] = table["source_type"].astype("category")
         info = {
             "reader": "aorta_pipeline.io.read_trajectories",
-            "group": None,
+            "requested_group": None,
+            "resolved_group": None,
+            "resolved_source": str(path.resolve()),
             "source_path": str(path.resolve()),
         }
 
@@ -703,11 +843,121 @@ def read_washout_trajectories(
     return table, info
 
 
+@dataclass(frozen=True)
+class ROICrossingResult:
+    events: pd.DataFrame
+    inside: np.ndarray
+    continuity_group: np.ndarray
+    gaps: pd.DataFrame
+
+
 def _empty_roi_events() -> pd.DataFrame:
     frame = _empty_events()
+    frame["continuity_group"] = pd.Series(dtype="int64")
+    frame["continuity_last_time"] = pd.Series(dtype="float64")
     frame["gap_frames"] = pd.Series(dtype="float64")
     frame["gap_exceeds_limit"] = pd.Series(dtype="bool")
     return frame
+
+
+def _empty_gaps() -> pd.DataFrame:
+    return pd.DataFrame(
+        {
+            "trajid": pd.Series(dtype="int64"),
+            "gap_start_time": pd.Series(dtype="float64"),
+            "gap_end_time": pd.Series(dtype="float64"),
+            "gap_frames": pd.Series(dtype="float64"),
+            "group_before": pd.Series(dtype="int64"),
+            "group_after": pd.Series(dtype="int64"),
+        }
+    )
+
+
+def _cross2(a: np.ndarray, b: np.ndarray) -> float:
+    return float(a[0] * b[1] - a[1] * b[0])
+
+
+def _projection_inside_intervals(
+    start: np.ndarray,
+    end: np.ndarray,
+    polygon: np.ndarray,
+    path: PolygonPath,
+) -> list[tuple[float, float]]:
+    """Exact parameter intervals inside one possibly concave 2D polygon."""
+    delta = end - start
+    cuts = [0.0, 1.0]
+    for edge_start, edge_end in zip(polygon, np.roll(polygon, -1, axis=0)):
+        edge = edge_end - edge_start
+        denominator = _cross2(delta, edge)
+        if abs(denominator) <= 1e-14:
+            continue
+        relative = edge_start - start
+        t = _cross2(relative, edge) / denominator
+        u = _cross2(relative, delta) / denominator
+        if -1e-10 <= t <= 1.0 + 1e-10 and -1e-10 <= u <= 1.0 + 1e-10:
+            cuts.append(float(np.clip(t, 0.0, 1.0)))
+    cuts = sorted(cuts)
+    unique = [cuts[0]]
+    for value in cuts[1:]:
+        if value - unique[-1] > 1e-10:
+            unique.append(value)
+    intervals = []
+    for lower, upper in pairwise(unique):
+        if upper - lower <= 1e-10:
+            continue
+        midpoint = start + ((lower + upper) / 2.0) * delta
+        if path.contains_point(midpoint):
+            intervals.append((lower, upper))
+    return intervals
+
+
+def _intersect_intervals(
+    left: list[tuple[float, float]],
+    right: list[tuple[float, float]],
+) -> list[tuple[float, float]]:
+    result = []
+    i = j = 0
+    while i < len(left) and j < len(right):
+        lower = max(left[i][0], right[j][0])
+        upper = min(left[i][1], right[j][1])
+        if upper - lower > 1e-10:
+            result.append((lower, upper))
+        if left[i][1] < right[j][1]:
+            i += 1
+        else:
+            j += 1
+    return result
+
+
+def _projection_candidate_mask(
+    start: np.ndarray,
+    end: np.ndarray,
+    polygon: np.ndarray,
+    cell_size: float,
+) -> np.ndarray:
+    """Flag segments that may meet a polygon boundary using an edge grid."""
+    lower = polygon.min(axis=0)
+    upper = polygon.max(axis=0)
+    shape = np.maximum(1, np.ceil((upper - lower) / cell_size).astype(int))
+    edge_counts = np.zeros(tuple(shape), dtype=np.int16)
+    for edge_start, edge_end in zip(polygon, np.roll(polygon, -1, axis=0)):
+        lo = np.maximum(0, np.floor((np.minimum(edge_start, edge_end) - lower) / cell_size).astype(int) - 1)
+        hi = np.minimum(shape - 1, np.floor((np.maximum(edge_start, edge_end) - lower) / cell_size).astype(int) + 1)
+        for ix in range(int(lo[0]), int(hi[0]) + 1):
+            for iy in range(int(lo[1]), int(hi[1]) + 1):
+                edge_counts[ix, iy] += 1
+
+    start_cell = np.floor((start - lower) / cell_size).astype(int)
+    end_cell = np.floor((end - lower) / cell_size).astype(int)
+    valid = np.all((start_cell >= 0) & (start_cell < shape), axis=1)
+    valid &= np.all((end_cell >= 0) & (end_cell < shape), axis=1)
+    same_cell = np.all(start_cell == end_cell, axis=1)
+    candidate = ~valid | ~same_cell
+    rows = np.flatnonzero(valid & same_cell)
+    if len(rows):
+        cells = start_cell[rows]
+        candidate[rows] |= edge_counts[cells[:, 0], cells[:, 1]] > 0
+    return candidate
 
 
 def detect_roi_crossings(
@@ -715,24 +965,24 @@ def detect_roi_crossings(
     roi: ProjectedROI,
     clock: CycleClock,
     maximum_gap_frames: float = 2.0,
-    bisection_iterations: int = 30,
-) -> tuple[pd.DataFrame, np.ndarray]:
-    """Detect projected-ROI entries/exits and return the aligned inside mask."""
+    edge_cell_size_m: float = 0.002,
+) -> ROICrossingResult:
+    """Detect all projected-ROI transitions along continuous trajectory segments."""
     required = {"trajid", "time", "x", "y", "z"}
     missing = sorted(required.difference(table.columns))
     if missing:
         raise ValueError(f"ROI trajectory table lacks columns: {missing}")
     if not np.isfinite(float(maximum_gap_frames)) or maximum_gap_frames < 0:
         raise ValueError("maximum_gap_frames must be finite and non-negative")
-    if int(bisection_iterations) < 1:
-        raise ValueError("bisection_iterations must be positive")
+    if not np.isfinite(float(edge_cell_size_m)) or edge_cell_size_m <= 0:
+        raise ValueError("edge_cell_size_m must be finite and positive")
 
     ids = table["trajid"].to_numpy()
     times = table["time"].to_numpy(float)
     positions = table[["x", "y", "z"]].to_numpy(float)
     n = len(table)
     if n == 0:
-        return _empty_roi_events(), np.zeros(0, dtype=bool)
+        return ROICrossingResult(_empty_roi_events(), np.zeros(0, dtype=bool), np.zeros(0, dtype=np.int64), _empty_gaps())
     if not np.isfinite(times).all() or not np.isfinite(positions).all():
         raise ValueError("ROI trajectory times and positions must be finite")
     same_track = ids[1:] == ids[:-1]
@@ -743,44 +993,105 @@ def detect_roi_crossings(
     if len(starts) != len(np.unique(ids)):
         raise ValueError("each trajectory id must occupy one contiguous block")
 
-    inside = roi.contains(positions)
-    entry_pairs = np.flatnonzero(same_track & ~inside[:-1] & inside[1:])
-    exit_pairs = np.flatnonzero(same_track & inside[:-1] & ~inside[1:])
-    left = np.sort(np.r_[entry_pairs, exit_pairs])
-    if len(left) == 0:
-        return _empty_roi_events(), inside
-    right = left + 1
-    direction = np.where(np.isin(left, entry_pairs), "entry", "exit")
+    dt = np.diff(times)
+    long_gap = same_track & (dt > float(maximum_gap_frames))
+    new_group = np.zeros(n, dtype=bool)
+    new_group[1:] = ~same_track | long_gap
+    continuity_group = np.cumsum(new_group, dtype=np.int64)
+    group_starts = np.unique(np.r_[0, np.flatnonzero(new_group)])
+    group_ends = np.r_[group_starts[1:], n]
+    continuity_last_time = np.empty(n, dtype=float)
+    for start, end in zip(group_starts, group_ends):
+        continuity_last_time[start:end] = times[end - 1]
+    gaps = _empty_gaps()
+    if long_gap.any():
+        left = np.flatnonzero(long_gap)
+        gaps = pd.DataFrame(
+            {
+                "trajid": ids[left],
+                "gap_start_time": times[left],
+                "gap_end_time": times[left + 1],
+                "gap_frames": dt[left],
+                "group_before": continuity_group[left],
+                "group_after": continuity_group[left + 1],
+            }
+        )
 
-    lo = np.zeros(len(left), dtype=float)
-    hi = np.ones(len(left), dtype=float)
-    start = positions[left]
-    delta = positions[right] - start
-    for _ in range(int(bisection_iterations)):
-        mid = (lo + hi) / 2.0
-        mid_inside = roi.contains(start + mid[:, None] * delta)
-        entry = direction == "entry"
-        hi = np.where(entry & mid_inside, mid, hi)
-        lo = np.where(entry & ~mid_inside, mid, lo)
-        lo = np.where(~entry & mid_inside, mid, lo)
-        hi = np.where(~entry & ~mid_inside, mid, hi)
-    alpha = (lo + hi) / 2.0
-    event_time = times[left] + alpha * (times[right] - times[left])
-    event_pos = start + alpha[:, None] * delta
+    inside = roi.contains(positions)
+    projections = [
+        (roi.xy_polygon, (0, 1)),
+        (roi.xz_polygon, (0, 2)),
+        (roi.yz_polygon, (1, 2)),
+    ]
+    continuous = same_track & (continuity_group[:-1] == continuity_group[1:])
+    candidate = np.zeros(n - 1, dtype=bool)
+    paths = []
+    for polygon, axes in projections:
+        if polygon is None:
+            continue
+        start2 = positions[:-1][:, axes]
+        end2 = positions[1:][:, axes]
+        candidate |= _projection_candidate_mask(start2, end2, polygon, float(edge_cell_size_m))
+        paths.append((polygon, axes, PolygonPath(polygon)))
+    segment_indices = np.flatnonzero(continuous & candidate)
+
+    records = []
+    for segment in segment_indices:
+        intervals = [(0.0, 1.0)]
+        for polygon, axes, path in paths:
+            projection_intervals = _projection_inside_intervals(
+                positions[segment, list(axes)],
+                positions[segment + 1, list(axes)],
+                polygon,
+                path,
+            )
+            intervals = _intersect_intervals(intervals, projection_intervals)
+            if not intervals:
+                break
+        state_inside = bool(inside[segment])
+        for lower, upper in intervals:
+            if not state_inside and lower > 1e-10:
+                records.append((segment, lower, "entry"))
+            state_inside = True
+            if upper < 1.0 - 1e-10:
+                records.append((segment, upper, "exit"))
+                state_inside = False
+
+    if not records:
+        return ROICrossingResult(_empty_roi_events(), inside, continuity_group, gaps)
+
+    event_segment = np.asarray([row[0] for row in records], dtype=np.int64)
+    alpha = np.asarray([row[1] for row in records], dtype=float)
+    direction = np.asarray([row[2] for row in records], dtype=object)
+    order = np.lexsort((alpha, event_segment))
+    event_segment, alpha, direction = event_segment[order], alpha[order], direction[order]
+    event_time = times[event_segment] + alpha * (times[event_segment + 1] - times[event_segment])
+    event_pos = positions[event_segment] + alpha[:, None] * (positions[event_segment + 1] - positions[event_segment])
+
+    keep = np.ones(len(event_time), dtype=bool)
+    if len(event_time) > 1:
+        same_event = (
+            (ids[event_segment[1:]] == ids[event_segment[:-1]])
+            & (direction[1:] == direction[:-1])
+            & np.isclose(event_time[1:], event_time[:-1], rtol=0.0, atol=1e-8)
+        )
+        keep[1:] = ~same_event
+    event_segment, alpha, direction = event_segment[keep], alpha[keep], direction[keep]
+    event_time, event_pos = event_time[keep], event_pos[keep]
 
     track_last_time = np.empty(n, dtype=float)
-    for start_index, end_index in zip(starts, ends):
-        track_last_time[start_index:end_index] = times[end_index - 1]
+    for start, end in zip(starts, ends):
+        track_last_time[start:end] = times[end - 1]
     if "source_type" in table:
-        sources = table["source_type"].to_numpy(dtype=object)
-        event_source = np.where(sources[left] == sources[right], sources[left], "mixed")
+        source_before = table["source_type"].iloc[event_segment].to_numpy(dtype=object)
+        source_after = table["source_type"].iloc[event_segment + 1].to_numpy(dtype=object)
+        event_source = np.where(source_before == source_after, source_before, "mixed")
     else:
-        event_source = np.full(len(left), "measured", dtype=object)
-    gap = times[right] - times[left]
+        event_source = np.full(len(event_segment), "measured", dtype=object)
 
     events = pd.DataFrame(
         {
-            "trajid": ids[left],
+            "trajid": ids[event_segment],
             "boundary_id": "roi",
             "direction": direction,
             "time": event_time,
@@ -792,15 +1103,17 @@ def detect_roi_crossings(
             "cycle": clock.cycle_index(event_time),
             "phase": clock.phase(event_time),
             "source_type": event_source,
-            "track_last_time": track_last_time[left],
-            "segment_start": left,
-            "segment_end": right,
+            "track_last_time": track_last_time[event_segment],
+            "continuity_group": continuity_group[event_segment],
+            "continuity_last_time": continuity_last_time[event_segment],
+            "segment_start": event_segment,
+            "segment_end": event_segment + 1,
             "exact_plane": False,
-            "gap_frames": gap,
-            "gap_exceeds_limit": gap > float(maximum_gap_frames),
+            "gap_frames": times[event_segment + 1] - times[event_segment],
+            "gap_exceeds_limit": False,
         }
     )
-    return events, inside
+    return ROICrossingResult(events, inside, continuity_group, gaps)
 
 
 __all__ = [

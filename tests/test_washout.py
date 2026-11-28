@@ -114,7 +114,7 @@ def test_detect_crossings_interpolates_entry_and_exit():
     assert events["boundary_id"].tolist() == ["valve", "valve"]
 
 
-def test_detect_crossings_handles_multiple_crossings_and_exact_plane_hit():
+def test_detect_crossings_handles_multiple_crossings():
     plane = Plane(name="boundary", center=np.zeros(3), normal=np.array([1.0, 0.0, 0.0]))
     trajid = np.ones(4, dtype=int)
     time = np.arange(4.0)
@@ -157,7 +157,9 @@ def test_detect_crossings_zero_run_counted_once_and_flagged():
     assert len(events) == 1
     assert events.iloc[0]["direction"] == "entry"
     assert bool(events.iloc[0]["exact_plane"])
-    assert 1.0 <= events.iloc[0]["time"] <= 2.0
+    assert events.iloc[0]["time"] == pytest.approx(2.0)
+    assert events.iloc[0]["x"] == pytest.approx(0.0)
+    assert events.iloc[0]["direction"] == "entry"
 
 
 def test_detect_crossings_preserves_source_provenance_and_last_time():
@@ -195,6 +197,10 @@ def test_detect_crossings_rejects_invalid_trajectory_tables(trajid, time, pos):
 
 def _event_table(rows: list[dict]) -> pd.DataFrame:
     frame = pd.DataFrame(rows)
+    if "trajid" not in frame:
+        frame["trajid"] = pd.Series(dtype="int64")
+    if "time" not in frame:
+        frame["time"] = pd.Series(dtype="float64")
     defaults = {
         "boundary_id": "roi",
         "x": 0.0,
@@ -378,6 +384,52 @@ def _box_roi() -> ProjectedROI:
     return ProjectedROI(xy_polygon=polygon, xz_polygon=polygon, yz_polygon=polygon)
 
 
+def test_read_washout_trajectories_rejects_missing_explicit_group(tmp_path):
+    import zarr
+
+    root = zarr.open_group(str(tmp_path / "run.zarr"), mode="w")
+    root.create_array("trajid", data=np.array([1, 1], dtype=np.int64))
+    root.create_array("time", data=np.array([1, 2], dtype=np.int64))
+    root.create_array("pos", data=np.array([[0.0, 0.0, 0.0], [0.1, 0.0, 0.0]]))
+
+    with pytest.raises(ValueError, match="filtered_trajectories"):
+        read_washout_trajectories(tmp_path / "run.zarr", group="filtered_trajectories")
+
+
+def test_read_washout_trajectories_rejects_linkage_substitution(tmp_path):
+    import zarr
+
+    root = zarr.open_group(str(tmp_path / "run.zarr"), mode="w")
+    for name in ("trajectories", "filtered_trajectories"):
+        group = root.create_group(name)
+        group.create_array("trajid", data=np.array([1, 1], dtype=np.int64))
+        group.create_array("time", data=np.array([1, 2], dtype=np.int64))
+        group.create_array("pos", data=np.array([[0.0, 0.0, 0.0], [0.1, 0.0, 0.0]]))
+    root.create_group("linkage").create_group("ptv_is")
+
+    with pytest.raises(ValueError, match="linkage"):
+        read_washout_trajectories(tmp_path / "run.zarr", group="filtered_trajectories")
+
+
+def test_read_washout_trajectories_preserves_table_source_type(tmp_path):
+    path = tmp_path / "tracks.parquet"
+    pd.DataFrame(
+        {
+            "trajid": [1, 1],
+            "time": [1, 2],
+            "x": [0.0, 0.1],
+            "y": 0.0,
+            "z": 0.0,
+            "source_type": ["measured", "virtual_lagrangian"],
+        }
+    ).to_parquet(path, index=False)
+
+    table, info = read_washout_trajectories(path)
+
+    assert table["source_type"].tolist() == ["measured", "virtual_lagrangian"]
+    assert info["reader"] == "aorta_pipeline.io.read_trajectories"
+
+
 def test_read_washout_trajectories_uses_flowtracks_zarr_reader(tmp_path):
     import zarr
 
@@ -395,7 +447,9 @@ def test_read_washout_trajectories_uses_flowtracks_zarr_reader(tmp_path):
     assert table["trajid"].tolist() == [1, 1, 2, 2]
     assert table["time"].tolist() == [1, 2, 2, 3]
     assert info["reader"] == "flowtracks.io.read_zarr_trajectories"
-    assert info["group"] == "trajectories"
+    assert info["requested_group"] == "trajectories"
+    assert info["resolved_group"] == "trajectories"
+    assert len(info["content_hash"]) == 64
     assert info["n_tracks"] == 2
 
 
@@ -411,16 +465,126 @@ def test_detect_roi_crossings_interpolates_and_flags_gaps():
         }
     )
 
-    events, inside = detect_roi_crossings(table, _box_roi(), clock, maximum_gap_frames=2)
+    result = detect_roi_crossings(table, _box_roi(), clock, maximum_gap_frames=2)
+    events, inside = result.events, result.inside
 
     assert inside.tolist() == [False, True, True, False, False, True]
-    assert events["direction"].tolist() == ["entry", "exit", "entry"]
-    np.testing.assert_allclose(events["time"], [2.0 / 3.0, 7.0 / 3.0, 2.0])
-    np.testing.assert_allclose(events["x"], [-1.0, 1.0, -1.0], atol=1e-5)
-    assert events["gap_frames"].tolist() == [1.0, 1.0, 5.0]
-    assert events["gap_exceeds_limit"].tolist() == [False, False, True]
-    assert events["boundary_id"].tolist() == ["roi", "roi", "roi"]
+    assert events["direction"].tolist() == ["entry", "exit"]
+    np.testing.assert_allclose(events["time"], [2.0 / 3.0, 7.0 / 3.0])
+    np.testing.assert_allclose(events["x"], [-1.0, 1.0], atol=1e-5)
+    assert events["gap_frames"].tolist() == [1.0, 1.0]
+    assert events["gap_exceeds_limit"].tolist() == [False, False]
+    assert events["boundary_id"].tolist() == ["roi", "roi"]
     assert events["u"].isna().all()
+    assert len(result.gaps) == 1
+    assert len(np.unique(result.continuity_group)) == 3
+
+
+def test_concave_roi_detects_multiple_crossings_in_one_segment():
+    polygon = np.array(
+        [
+            [-2.0, -1.0],
+            [2.0, -1.0],
+            [2.0, 1.0],
+            [1.0, 1.0],
+            [1.0, -0.5],
+            [-1.0, -0.5],
+            [-1.0, 1.0],
+            [-2.0, 1.0],
+        ]
+    )
+    roi = ProjectedROI(xy_polygon=polygon, xz_polygon=None)
+    table = pd.DataFrame(
+        {
+            "trajid": [1, 1],
+            "time": [0.0, 1.0],
+            "x": [-3.0, 3.0],
+            "y": 0.0,
+            "z": 0.0,
+        }
+    )
+
+    result = detect_roi_crossings(table, roi, CycleClock(period_frames=10.0))
+
+    assert result.events["direction"].tolist() == ["entry", "exit", "entry", "exit"]
+    np.testing.assert_allclose(result.events["time"], [1.0 / 6.0, 1.0 / 3.0, 2.0 / 3.0, 5.0 / 6.0])
+    np.testing.assert_allclose(result.events["x"], [-2.0, -1.0, 1.0, 2.0], atol=1e-6)
+
+
+def test_long_inside_gap_breaks_episode_and_age_continuity():
+    clock = CycleClock(period_frames=10.0)
+    table = pd.DataFrame(
+        {
+            "trajid": [1, 1, 1, 1, 1],
+            "time": [0.0, 1.0, 2.0, 100.0, 101.0],
+            "x": [-2.0, -0.5, 0.5, 0.5, 2.0],
+            "y": 0.0,
+            "z": 0.0,
+        }
+    )
+    result = detect_roi_crossings(table, _box_roi(), clock, maximum_gap_frames=2)
+
+    assert len(result.gaps) == 1
+    assert result.gaps.iloc[0]["gap_frames"] == 98.0
+    assert result.events["direction"].tolist() == ["entry", "exit"]
+    assert result.events["continuity_group"].tolist() == [0, 1]
+
+    entries = result.events[result.events["direction"] == "entry"]
+    exits = result.events[result.events["direction"] == "exit"]
+    episodes = build_residence_episodes(entries, exits, clock)
+    assert len(episodes) == 1
+    assert bool(episodes.iloc[0]["censored"])
+    assert episodes.iloc[0]["censor_reason"] == "observation_gap"
+    assert episodes.iloc[0]["follow_up_frames"] == pytest.approx(4.0 / 3.0)
+
+    samples = assign_particle_age(
+        table["trajid"].to_numpy(),
+        table["time"].to_numpy(float),
+        entries,
+        clock,
+        inside=result.inside,
+        continuity_group=result.continuity_group,
+    )
+    assert samples.loc[3, "left_censored"]
+    assert np.isnan(samples.loc[3, "age_over_t"])
+
+
+def test_residence_episodes_exclude_entries_after_observation_end():
+    clock = CycleClock(period_frames=10.0)
+    entries = _event_table([{"trajid": 1, "time": 1.0}, {"trajid": 2, "time": 20.0}])
+    exits = _event_table([])
+
+    episodes = build_residence_episodes(entries, exits, clock, observation_end=10.0)
+
+    assert episodes["trajid"].tolist() == [1]
+    assert bool(episodes.iloc[0]["censored"])
+
+
+def test_regional_age_counts_all_particles_and_empty_schema():
+    clock = CycleClock(period_frames=10.0)
+    samples = assign_particle_age(
+        np.array([1, 1, 2]),
+        np.array([0.0, 1.0, 0.0]),
+        _event_table([]),
+        clock,
+    )
+    summary = summarize_regional_age(samples, np.array(["a", "a", "b"]), n_phase_bins=1)
+
+    assert summary["n_particles"].tolist() == [1, 1]
+    assert summary["n_valid_age"].tolist() == [0, 0]
+
+    empty = summarize_regional_age(samples.iloc[:0], np.array([], dtype=str), n_phase_bins=1)
+    assert empty.empty
+    assert {"region", "cycle", "phase_bin", "n_samples", "n_particles", "age_mean"}.issubset(empty.columns)
+
+
+def test_residence_summary_empty_schema():
+    clock = CycleClock(period_frames=10.0)
+    episodes = build_residence_episodes(_event_table([]), _event_table([]), clock)
+    summary = summarize_residence(episodes, u_bins=None, phase_bins=np.array([0.0, 1.0]))
+
+    assert summary.empty
+    assert {"phase_bin", "n_entries", "n_completed", "n_censored", "km_median_over_t"}.issubset(summary.columns)
 
 
 def test_washout_cli_stage_is_opt_in():
@@ -429,6 +593,29 @@ def test_washout_cli_stage_is_opt_in():
     assert args.stage == "washout"
     assert args.input.as_posix() == "run.zarr"
     assert args.run_dir.as_posix() == "out"
+
+
+def test_washout_cli_requires_only_roi_and_all_skips_washout(tmp_path, monkeypatch):
+    from aorta_pipeline import cli, washout_integration
+
+    roi = tmp_path / "roi.json"
+    roi.write_text("{}", encoding="utf-8")
+    config = {"geometry": {"roi": str(roi)}}
+    monkeypatch.setattr(cli, "load_settings", lambda _path=None: config)
+    calls = []
+    monkeypatch.setattr(washout_integration, "run_washout", lambda *args: calls.append(args) or {})
+
+    assert cli.main(["washout", "--input", "tracks.parquet", "--run-dir", str(tmp_path / "run")]) == 0
+    assert len(calls) == 1
+
+    monkeypatch.setattr(cli, "require_files", lambda *_args: None)
+    monkeypatch.setattr(cli, "run_filtration", lambda *_args: {"trajectories": tmp_path / "tracks.parquet"})
+    monkeypatch.setattr(cli, "run_eulerian", lambda *_args: tmp_path / "eulerian.pvd")
+    monkeypatch.setattr(cli, "run_extension", lambda *_args, **_kwargs: tmp_path / "points")
+    monkeypatch.setattr(cli, "run_cohorts", lambda *_args: {})
+    monkeypatch.setattr(cli, "run_validation", lambda *_args: tmp_path / "validation")
+    assert cli.main(["all", "--input", "tracks.parquet", "--run-dir", str(tmp_path / "all")]) == 0
+    assert len(calls) == 1
 
 
 def test_run_washout_synthetic_outputs_and_manifest(tmp_path):
@@ -454,6 +641,7 @@ def test_run_washout_synthetic_outputs_and_manifest(tmp_path):
             "x": [-2.0, -0.5, 0.5, 2.0, 0.5, 1.5, 2.5],
             "y": 0.0,
             "z": 0.0,
+            "source_type": ["measured", "measured", "measured", "measured", "measured", "virtual_lagrangian", "virtual_lagrangian"],
         }
     ).to_parquet(trajectory_path, index=False)
     config = {
@@ -466,8 +654,7 @@ def test_run_washout_synthetic_outputs_and_manifest(tmp_path):
             "phase_bins": 2,
             "trajectory_group": "trajectories",
             "region_name": "measured_roi",
-            "pilot_context": "CompleteTest/wp1",
-            "roi_bisection_iterations": 30,
+            "roi_edge_cell_size_m": 0.5,
             "age_grid": {"cell_size_m": 1.0, "max_cells": [10, 10, 10]},
         },
     }
@@ -497,10 +684,14 @@ def test_run_washout_synthetic_outputs_and_manifest(tmp_path):
     assert manifest["counts"]["n_entries"] == 1
     assert manifest["counts"]["n_exits"] == 2
     assert manifest["counts"]["n_left_censored_tracks"] == 1
+    assert manifest["counts"]["n_virtual_samples"] == 2
     assert manifest["geometry"]["boundary"] == "projected_roi"
     assert manifest["geometry"]["inlet_plane_available"] is False
     assert manifest["clock"]["period_frames"] == 10.0
-    assert any("1.17" in item for item in manifest["limitations"])
+    assert manifest["phase_qc"]["status"] == "ok"
+    assert manifest["phase_qc"]["mismatch_count"] == 0
+    assert len(manifest["analysis_config"]["sha256"]) == 64
+    assert any("Observed coverage" in item for item in manifest["limitations"])
 
     config_path = tmp_path / "washout.json"
     config_path.write_text(json.dumps(config), encoding="utf-8")
@@ -517,3 +708,46 @@ def test_run_washout_synthetic_outputs_and_manifest(tmp_path):
         ]
     ) == 0
     assert (cli_run / "results" / "washout" / "washout_manifest.json").exists()
+
+
+def test_run_washout_xy_only_roi_uses_trajectory_bounds(tmp_path):
+    roi_path = tmp_path / "roi.json"
+    roi_path.write_text(
+        json.dumps(
+            {
+                "xy_polygon": [[-0.1, -0.1], [0.1, -0.1], [0.1, 0.1], [-0.1, 0.1]],
+                "xz_polygon": None,
+                "yz_polygon": None,
+            }
+        ),
+        encoding="utf-8",
+    )
+    trajectory_path = tmp_path / "tracks.parquet"
+    pd.DataFrame(
+        {
+            "trajid": [1, 1],
+            "time": [1, 2],
+            "x": [-0.05, 0.0],
+            "y": [0.2, 0.3],
+            "z": [-0.3, -0.2],
+        }
+    ).to_parquet(trajectory_path, index=False)
+    config = {
+        "geometry": {"roi": str(roi_path)},
+        "washout": {
+            "frame_rate": 10.0,
+            "period_frames": 10.0,
+            "phase_bins": 2,
+            "age_grid": {"cell_size_m": 0.1, "max_cells": [10, 10, 10]},
+        },
+    }
+
+    outputs = run_washout(trajectory_path, tmp_path / "run", config)
+    manifest = json.loads(Path(outputs["manifest"]).read_text(encoding="utf-8"))
+
+    assert manifest["age_grid"]["shape"] == [2, 2, 4, 2]
+    assert manifest["geometry"]["bounds_source"] == ["roi_polygon", "roi_polygon", "trajectory_fallback"]
+    assert manifest["counts"]["n_entries"] == 0
+    residence = pd.read_csv(outputs["residence_by_phase"])
+    assert residence.empty
+    assert {"phase_bin", "n_entries", "n_completed", "n_censored"}.issubset(residence.columns)

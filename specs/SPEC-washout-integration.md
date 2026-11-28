@@ -27,12 +27,17 @@ aorta-pipeline washout --input TRAJECTORIES --run-dir RUN_DIR --config CONFIG
 - `washout` is opt-in and is not added to `all`.
 - Zarr input is read through `flowtracks.io.read_zarr_trajectories`, including
   Flowtracks RunStore subgroups (`trajectories` or `filtered_trajectories`).
-  Parquet/CSV use the existing aortic reader.
-- ROI events use outside→inside entry and inside→outside exit with vectorized
-  bisection. Gaps larger than `maximum_crossing_gap_frames` are flagged and not
-  silently treated as ordinary one-frame links.
+  The requested/resolved group is preflighted; missing groups and linkage-based
+  substitution fail explicitly. Consumed `trajid/time/pos` arrays are hashed.
+  Parquet/CSV use the existing aortic reader and preserve supplied
+  `source_type` values.
+- ROI events use exact segment/polygon interval clipping, so concave ROIs and
+  multiple crossings per segment are supported. Gaps larger than
+  `maximum_crossing_gap_frames` break analytical continuity, are recorded in QC,
+  and censor open episodes at the last contiguous observation.
 - Configuration adds a `washout` block: frame rate, period, phase zero, maximum
-  crossing gap, phase bins, age-grid cell size, and trajectory table name.
+  crossing gap, ROI edge-grid cell size, phase bins, age-grid cell size, and
+  trajectory table name.
 - The stage requires only `geometry.roi`; legacy chamber/line geometry is not
   required.
 - Outputs:
@@ -43,8 +48,14 @@ aorta-pipeline washout --input TRAJECTORIES --run-dir RUN_DIR --config CONFIG
   - `regional_age_summary.csv`
   - `age_grid.zarr`
   - `washout_manifest.json`
-- Manifest records input/ROI hashes, clock settings, counts, censoring,
-  reconstruction provenance, and pilot limitations.
+- Manifest records resolved input/content/ROI hashes, effective configuration
+  hash/settings, clock settings, whole-frame phase cross-check against
+  `flowtracks.phasing.phase_of_frame`, counts, censoring, reconstruction
+  provenance, grid bounds sources, and pilot limitations.
+- Coverage below three periods always adds an explicit limitation, even when
+  `pilot_context` is omitted.
+- Age-grid axes not constrained by ROI polygons fall back to trajectory extents
+  with one-cell padding, recorded in the manifest.
 
 ## Project structure
 
