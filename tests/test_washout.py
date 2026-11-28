@@ -549,7 +549,7 @@ def test_roi_crossing_near_boundary_uses_float64_geometry():
         {
             "trajid": [1, 1],
             "time": [0.0, 1.0],
-            "x": [1.0 - 1e-7, 1.0 + 1e-7],
+            "x": [1.0 - 1e-8, 1.0 + 1e-8],
             "y": 0.0,
             "z": 0.0,
         }

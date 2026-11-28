@@ -1028,7 +1028,7 @@ def _projection_intersection_mask(
     chunk_size: int = 2_000,
 ) -> np.ndarray:
     """Vectorized prefilter for segments that meet any polygon edge."""
-    edge_start = polygon.astype(np.float32)
+    edge_start = polygon
     edge = np.roll(edge_start, -1, axis=0) - edge_start
     hit = np.zeros(len(start), dtype=bool)
     for offset in range(0, len(start), chunk_size):
@@ -1125,8 +1125,8 @@ def detect_roi_crossings(
         edge_hit = np.zeros(len(segment_indices), dtype=bool)
         for polygon, axes, _path in paths:
             edge_hit |= _projection_intersection_mask(
-                positions[segment_indices][:, axes].astype(np.float32),
-                positions[segment_indices + 1][:, axes].astype(np.float32),
+                positions[segment_indices][:, axes],
+                positions[segment_indices + 1][:, axes],
                 polygon,
             )
         segment_indices = segment_indices[edge_hit]
