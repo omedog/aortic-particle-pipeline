@@ -485,10 +485,160 @@ def summarize_residence(
     return pd.DataFrame(rows)
 
 
+_AGE_COLUMNS = [
+    "trajid",
+    "time",
+    "entry_time_used",
+    "age_over_t",
+    "left_censored",
+    "inside",
+    "cycle",
+    "phase",
+]
+
+
+def _empty_age_samples() -> pd.DataFrame:
+    return pd.DataFrame({name: pd.Series(dtype="float64") for name in _AGE_COLUMNS})
+
+
+def assign_particle_age(
+    trajid,
+    time,
+    entries: pd.DataFrame,
+    clock: CycleClock,
+    inside=None,
+) -> pd.DataFrame:
+    """Assign global age since the most recent observed domain entry."""
+    ids = np.asarray(trajid)
+    times = np.asarray(time, dtype=float)
+    if ids.ndim != 1 or times.ndim != 1 or len(ids) != len(times):
+        raise ValueError("trajid and time must be aligned 1-D arrays")
+    if not np.isfinite(times).all():
+        raise ValueError("time must be finite")
+    if not {"trajid", "time"}.issubset(entries.columns):
+        raise ValueError("entry events require trajid and time columns")
+    n = len(ids)
+    if n == 0:
+        return _empty_age_samples()
+    if inside is None:
+        inside_mask = np.ones(n, dtype=bool)
+    else:
+        inside_mask = np.asarray(inside, dtype=bool)
+        if inside_mask.ndim != 1 or len(inside_mask) != n:
+            raise ValueError("inside must be a boolean mask aligned with samples")
+
+    same_track = ids[1:] == ids[:-1]
+    if np.any(same_track & (times[1:] <= times[:-1])):
+        raise ValueError("time must be strictly increasing within each trajectory")
+    starts = np.r_[0, np.flatnonzero(~same_track) + 1]
+    ends = np.r_[starts[1:], n]
+    if len(starts) != len(np.unique(ids)):
+        raise ValueError("each trajectory id must occupy one contiguous block")
+
+    entry_groups = {
+        key: group.sort_values("time", kind="mergesort")["time"].to_numpy(float)
+        for key, group in entries.groupby("trajid", sort=False)
+    }
+    entry_used = np.full(n, np.nan, dtype=float)
+    age = np.full(n, np.nan, dtype=float)
+    for start, end in zip(starts, ends):
+        entry_times = entry_groups.get(ids[start])
+        if entry_times is None or len(entry_times) == 0:
+            continue
+        positions = np.searchsorted(entry_times, times[start:end], side="right") - 1
+        valid = positions >= 0
+        local_indices = np.flatnonzero(valid)
+        if len(local_indices) == 0:
+            continue
+        selected = entry_times[positions[valid]]
+        rows = start + local_indices
+        entry_used[rows] = selected
+        age[rows] = clock.normalize(times[rows] - selected)
+
+    left_censored = inside_mask & ~np.isfinite(entry_used)
+    entry_used[~inside_mask] = np.nan
+    age[~inside_mask] = np.nan
+    return pd.DataFrame(
+        {
+            "trajid": ids,
+            "time": times,
+            "entry_time_used": entry_used,
+            "age_over_t": age,
+            "left_censored": left_censored,
+            "inside": inside_mask,
+            "cycle": clock.cycle_index(times),
+            "phase": clock.phase(times),
+        }
+    )
+
+
+def summarize_regional_age(
+    samples: pd.DataFrame,
+    region_id,
+    n_phase_bins: int,
+) -> pd.DataFrame:
+    """Summarize exact global ages of particles currently inside each region."""
+    required = {"trajid", "age_over_t", "left_censored", "inside", "cycle", "phase"}
+    missing = sorted(required.difference(samples.columns))
+    if missing:
+        raise ValueError(f"age samples lack columns: {missing}")
+    if int(n_phase_bins) < 1:
+        raise ValueError("n_phase_bins must be positive")
+    n_phase_bins = int(n_phase_bins)
+    if samples.empty:
+        return pd.DataFrame()
+
+    if isinstance(region_id, str) and region_id in samples.columns:
+        labels = samples[region_id].to_numpy()
+    else:
+        labels = np.asarray(region_id)
+        if labels.ndim == 0:
+            labels = np.full(len(samples), labels.item())
+        if labels.ndim != 1 or len(labels) != len(samples):
+            raise ValueError("region_id must be a column name or aligned labels")
+
+    work = samples.copy()
+    work["_region"] = labels
+    work["phase_bin"] = np.floor(work["phase"] * n_phase_bins)
+    valid = work["inside"] & np.isfinite(work["phase"])
+    valid &= (work["phase_bin"] >= 0) & (work["phase_bin"] < n_phase_bins)
+    work = work[valid]
+    work["phase_bin"] = work["phase_bin"].astype(int)
+    if work.empty:
+        return pd.DataFrame()
+
+    rows = []
+    for (region, cycle, phase_bin), group in work.groupby(
+        ["_region", "cycle", "phase_bin"], sort=False, dropna=False
+    ):
+        exact = group["inside"] & ~group["left_censored"] & np.isfinite(group["age_over_t"])
+        ages = group.loc[exact, "age_over_t"].to_numpy(float)
+        rows.append(
+            {
+                "region": region,
+                "cycle": int(cycle),
+                "phase_bin": int(phase_bin),
+                "phase_lower": phase_bin / n_phase_bins,
+                "phase_upper": (phase_bin + 1) / n_phase_bins,
+                "n_samples": len(group),
+                "n_particles": int(group.loc[exact, "trajid"].nunique()),
+                "n_left_censored": int(group["left_censored"].sum()),
+                "n_valid_age": len(ages),
+                "age_mean": float(np.mean(ages)) if len(ages) else np.nan,
+                "age_std": float(np.std(ages)) if len(ages) else np.nan,
+                "age_min": float(np.min(ages)) if len(ages) else np.nan,
+                "age_max": float(np.max(ages)) if len(ages) else np.nan,
+            }
+        )
+    return pd.DataFrame(rows)
+
+
 __all__ = [
     "CycleClock",
     "Plane",
+    "assign_particle_age",
     "build_residence_episodes",
     "detect_crossings",
+    "summarize_regional_age",
     "summarize_residence",
 ]

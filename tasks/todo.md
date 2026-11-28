@@ -14,15 +14,15 @@
   - Acceptance: exact RT/T, first subsequent exit, finite censored follow-up.
   - Verify: focused tests and Ruff.
   - Files: `aortic-particle-pipeline/aorta_pipeline/washout.py`, `tests/test_washout.py`.
-- [ ] Task 6: Implement global age assignment and regional summaries.
+- [x] Task 6: Implement global age assignment and regional summaries.
   - Acceptance: exact age/T, re-entry reset, left-censored NaN, region/cycle/phase counts.
   - Verify: focused tests and Ruff.
   - Files: `aortic-particle-pipeline/aorta_pipeline/washout.py`, `tests/test_washout.py`.
 
 ## Checkpoint: Aortic core
 
-- [ ] Aortic focused tests pass.
-- [ ] Changed files pass Ruff.
+- [x] Aortic focused tests pass.
+- [x] Changed files pass Ruff.
 - [ ] Existing `postptv` helpers are reused where appropriate.
 - [ ] Human reviews the aortic washout API.
 

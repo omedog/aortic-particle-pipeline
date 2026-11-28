@@ -7,8 +7,10 @@ import pytest
 from aorta_pipeline.washout import (
     CycleClock,
     Plane,
+    assign_particle_age,
     build_residence_episodes,
     detect_crossings,
+    summarize_regional_age,
     summarize_residence,
 )
 
@@ -301,3 +303,63 @@ def test_summarize_residence_groups_by_inlet_and_phase_bins():
     assert summary["n_entries"].tolist() == [1, 1, 1]
     assert summary["u_bin"].tolist() == [0, 0, 1]
     assert summary["phase_bin"].tolist() == [0, 1, 0]
+
+
+def test_assign_particle_age_exact_left_censored_and_outside():
+    clock = CycleClock(period_frames=2.0)
+    trajid = np.array([1, 1, 1, 2, 2, 2])
+    time = np.array([0.0, 1.0, 2.0, 0.0, 1.0, 2.0])
+    entries = _event_table([{"trajid": 1, "time": 1.5}, {"trajid": 2, "time": 0.0}])
+    inside = np.array([True, True, True, True, False, True])
+
+    samples = assign_particle_age(trajid, time, entries, clock, inside=inside)
+
+    np.testing.assert_allclose(samples["age_over_t"], [np.nan, np.nan, 0.25, 0.0, np.nan, 1.0], equal_nan=True)
+    assert samples["left_censored"].tolist() == [True, True, False, False, False, False]
+    assert samples["inside"].tolist() == [True, True, True, True, False, True]
+    np.testing.assert_allclose(samples["entry_time_used"], [np.nan, np.nan, 1.5, 0.0, np.nan, 0.0], equal_nan=True)
+
+
+def test_assign_particle_age_resets_on_reentry_and_tracks_cycle_phase():
+    clock = CycleClock(period_frames=2.0, phase_zero_frame=0.0)
+    trajid = np.ones(4, dtype=int)
+    time = np.array([0.0, 2.0, 3.0, 4.0])
+    entries = _event_table([{"trajid": 1, "time": 1.0}, {"trajid": 1, "time": 3.0}])
+
+    samples = assign_particle_age(trajid, time, entries, clock)
+
+    np.testing.assert_allclose(samples["age_over_t"], [np.nan, 0.5, 0.0, 0.5], equal_nan=True)
+    np.testing.assert_array_equal(samples["cycle"], [0, 1, 1, 2])
+    np.testing.assert_allclose(samples["phase"], [0.0, 0.0, 0.5, 0.0])
+
+
+def test_summarize_regional_age_counts_and_exact_statistics():
+    clock = CycleClock(period_frames=10.0)
+    trajid = np.array([1, 1, 2, 2, 3, 3])
+    time = np.arange(6.0)
+    entries = _event_table([{"trajid": 1, "time": 0.0}, {"trajid": 2, "time": 1.0}])
+    samples = assign_particle_age(trajid, time, entries, clock)
+    samples["region"] = ["a", "a", "a", "b", "b", "b"]
+
+    summary = summarize_regional_age(samples, "region", n_phase_bins=1)
+
+    assert summary["region"].tolist() == ["a", "b"]
+    assert summary["n_samples"].tolist() == [3, 3]
+    assert summary["n_left_censored"].tolist() == [0, 2]
+    assert summary["n_valid_age"].tolist() == [3, 1]
+    np.testing.assert_allclose(summary["age_mean"], [0.2 / 3.0, 0.2])
+
+
+def test_summarize_regional_age_accepts_array_labels():
+    clock = CycleClock(period_frames=1.0)
+    samples = assign_particle_age(
+        np.array([1, 1]),
+        np.array([0.0, 1.0]),
+        _event_table([{"trajid": 1, "time": 0.0}]),
+        clock,
+    )
+
+    summary = summarize_regional_age(samples, np.array(["left", "right"]), n_phase_bins=1)
+
+    assert summary["region"].tolist() == ["left", "right"]
+    assert summary["n_valid_age"].tolist() == [1, 1]

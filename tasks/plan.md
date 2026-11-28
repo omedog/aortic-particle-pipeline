@@ -31,11 +31,11 @@ It is explicitly a one-cycle pilot, not a 3–5-cycle validation.
 - [x] Task 3: Implement `CycleClock` and `Plane` with focused tests.
 - [x] Task 4: Implement directed crossing-event extraction with focused tests.
 - [x] Task 5: Implement first-exit episodes and censor-aware summaries.
-- [ ] Task 6: Implement global age assignment and regional summaries.
+- [x] Task 6: Implement global age assignment and regional summaries.
 
 ### Checkpoint: Aortic core
-- [ ] Aortic focused tests pass.
-- [ ] Ruff passes for changed files.
+- [x] Aortic focused tests pass.
+- [x] Ruff passes for changed files.
 - [ ] Existing `postptv` helpers are reused where appropriate.
 - [ ] Review API before ROI/pipeline integration.
 
