@@ -751,7 +751,7 @@ def read_washout_trajectories(
 
     if path.suffix.lower() == ".zarr" or (path.is_dir() and (path / "zarr.json").exists()):
         import zarr
-        from flowtracks.io import read_zarr_trajectories
+        from flowtracks.io import read_zarr_arrays
 
         root = zarr.open_group(str(path), mode="r")
         if group in root:
@@ -775,24 +775,17 @@ def read_washout_trajectories(
             raise ValueError(f"Resolved Zarr source {resolved_group!r} lacks arrays: {missing}")
         content_hash = _zarr_content_hash(target)
 
-        tracks = read_zarr_trajectories(path, group=group)
-        total = sum(len(trajectory.time()) for trajectory in tracks)
-        ids = np.empty(total, dtype=np.int64)
-        times = np.empty(total, dtype=float)
-        pos_all = np.empty((total, 3), dtype=float)
-        offset = 0
-        for trajectory in tracks:
-            track_time = np.asarray(trajectory.time(), dtype=float)
-            count = len(track_time)
-            if count == 0:
-                continue
-            stop = offset + count
-            ids[offset:stop] = trajectory.trajid()
-            times[offset:stop] = track_time
-            pos_all[offset:stop] = np.asarray(trajectory.pos(), dtype=float)
-            offset = stop
-        del tracks
-        if total:
+        arrays = read_zarr_arrays(path, group=group)
+        ids = np.asarray(arrays["trajid"], dtype=np.int64)
+        times = np.asarray(arrays["time"], dtype=float)
+        pos_all = np.asarray(arrays["pos"], dtype=float)
+        if len(ids) and (
+            np.any(ids[1:] < ids[:-1])
+            or np.any((ids[1:] == ids[:-1]) & (times[1:] <= times[:-1]))
+        ):
+            order = np.lexsort((times, ids))
+            ids, times, pos_all = ids[order], times[order], pos_all[order]
+        if len(ids):
             table = pd.DataFrame(
                 {
                     "trajid": ids,
@@ -801,13 +794,14 @@ def read_washout_trajectories(
                     "y": pos_all[:, 1],
                     "z": pos_all[:, 2],
                     "source_type": "measured",
-                }
+                },
+                copy=False,
             )
             table["source_type"] = table["source_type"].astype("category")
         else:
             table = pd.DataFrame(columns=["trajid", "time", "x", "y", "z", "source_type"])
         info = {
-            "reader": "flowtracks.io.read_zarr_trajectories",
+            "reader": "flowtracks.io.read_zarr_arrays",
             "requested_group": group,
             "resolved_group": resolved_group,
             "resolved_source": f"{path.resolve()}#{resolved_group}",
@@ -877,6 +871,16 @@ def _cross2(a: np.ndarray, b: np.ndarray) -> float:
     return float(a[0] * b[1] - a[1] * b[0])
 
 
+def _merge_intervals(intervals: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    merged: list[tuple[float, float]] = []
+    for lower, upper in sorted(intervals):
+        if merged and lower <= merged[-1][1] + 1e-10:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], upper))
+        else:
+            merged.append((lower, upper))
+    return merged
+
+
 def _projection_inside_intervals(
     start: np.ndarray,
     end: np.ndarray,
@@ -908,7 +912,7 @@ def _projection_inside_intervals(
         midpoint = start + ((lower + upper) / 2.0) * delta
         if path.contains_point(midpoint):
             intervals.append((lower, upper))
-    return intervals
+    return _merge_intervals(intervals)
 
 
 def _intersect_intervals(
@@ -926,7 +930,7 @@ def _intersect_intervals(
             i += 1
         else:
             j += 1
-    return result
+    return _merge_intervals(result)
 
 
 def _projection_candidate_mask(

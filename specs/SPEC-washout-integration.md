@@ -25,7 +25,7 @@ aorta-pipeline washout --input TRAJECTORIES --run-dir RUN_DIR --config CONFIG
 ```
 
 - `washout` is opt-in and is not added to `all`.
-- Zarr input is read through `flowtracks.io.read_zarr_trajectories`, including
+- Zarr input is read through `flowtracks.io.read_zarr_arrays`, including
   Flowtracks RunStore subgroups (`trajectories` or `filtered_trajectories`).
   The requested/resolved group is preflighted; missing groups and linkage-based
   substitution fail explicitly. Consumed `trajid/time/pos` arrays are hashed.

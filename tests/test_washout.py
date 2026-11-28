@@ -446,11 +446,54 @@ def test_read_washout_trajectories_uses_flowtracks_zarr_reader(tmp_path):
 
     assert table["trajid"].tolist() == [1, 1, 2, 2]
     assert table["time"].tolist() == [1, 2, 2, 3]
-    assert info["reader"] == "flowtracks.io.read_zarr_trajectories"
+    assert info["reader"] == "flowtracks.io.read_zarr_arrays"
     assert info["requested_group"] == "trajectories"
     assert info["resolved_group"] == "trajectories"
     assert len(info["content_hash"]) == 64
     assert info["n_tracks"] == 2
+
+    original_hash = info["content_hash"]
+    group["pos"][0, 0] = 0.25
+    _, changed_info = read_washout_trajectories(tmp_path / "run.zarr")
+    assert changed_info["content_hash"] != original_hash
+
+
+def test_run_washout_manifest_records_resolved_zarr_content(tmp_path):
+    import zarr
+
+    root = zarr.open_group(str(tmp_path / "run.zarr"), mode="w")
+    group = root.create_group("trajectories")
+    group.create_array("trajid", data=np.array([1, 1], dtype=np.int64))
+    group.create_array("time", data=np.array([1, 2], dtype=np.int64))
+    group.create_array("pos", data=np.array([[0.0, 0.0, 0.0], [0.1, 0.0, 0.0]]))
+    roi_path = tmp_path / "roi.json"
+    roi_path.write_text(
+        json.dumps(
+            {
+                "xy_polygon": [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]],
+                "xz_polygon": [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]],
+                "yz_polygon": [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]],
+            }
+        ),
+        encoding="utf-8",
+    )
+    config = {
+        "geometry": {"roi": str(roi_path)},
+        "washout": {
+            "frame_rate": 10.0,
+            "period_frames": 10.0,
+            "phase_bins": 2,
+            "age_grid": {"cell_size_m": 0.5, "max_cells": [10, 10, 10]},
+        },
+    }
+    _, expected_info = read_washout_trajectories(tmp_path / "run.zarr")
+
+    outputs = run_washout(tmp_path / "run.zarr", tmp_path / "run", config)
+    manifest = json.loads(Path(outputs["manifest"]).read_text(encoding="utf-8"))
+
+    assert manifest["input"]["resolved_group"] == "trajectories"
+    assert manifest["input"]["resolved_source"].endswith("#trajectories")
+    assert manifest["input"]["content_hash"] == expected_info["content_hash"]
 
 
 def test_detect_roi_crossings_interpolates_and_flags_gaps():
@@ -509,6 +552,35 @@ def test_concave_roi_detects_multiple_crossings_in_one_segment():
     assert result.events["direction"].tolist() == ["entry", "exit", "entry", "exit"]
     np.testing.assert_allclose(result.events["time"], [1.0 / 6.0, 1.0 / 3.0, 2.0 / 3.0, 5.0 / 6.0])
     np.testing.assert_allclose(result.events["x"], [-2.0, -1.0, 1.0, 2.0], atol=1e-6)
+
+
+def test_concave_vertex_tangency_does_not_create_exit_entry_pair():
+    polygon = np.array(
+        [
+            [-2.0, -1.0],
+            [2.0, -1.0],
+            [2.0, 1.0],
+            [0.2, 1.0],
+            [0.0, 0.0],
+            [-0.2, 1.0],
+            [-2.0, 1.0],
+        ]
+    )
+    roi = ProjectedROI(xy_polygon=polygon, xz_polygon=None)
+    table = pd.DataFrame(
+        {
+            "trajid": [1, 1],
+            "time": [0.0, 1.0],
+            "x": [-1.0, 1.0],
+            "y": 0.0,
+            "z": 0.0,
+        }
+    )
+
+    result = detect_roi_crossings(table, roi, CycleClock(period_frames=10.0))
+
+    assert result.events.empty
+    assert result.inside.tolist() == [True, True]
 
 
 def test_long_inside_gap_breaks_episode_and_age_continuity():
@@ -673,6 +745,20 @@ def test_run_washout_synthetic_outputs_and_manifest(tmp_path):
     }
     assert expected.issubset(outputs)
     assert all(Path(path).exists() for path in outputs.values())
+
+    import xarray as xr
+
+    grid = xr.open_zarr(outputs["age_grid"])
+    left_cell = grid.isel(x=0, y=1, z=1, phase=0)
+    right_cell = grid.isel(x=1, y=1, z=1, phase=0)
+    assert int(left_cell["n_samples"]) == 1
+    assert int(left_cell["n_valid_age"]) == 1
+    assert float(left_cell["age_mean_over_t"]) == pytest.approx(1.0 / 30.0)
+    assert int(right_cell["n_samples"]) == 2
+    assert int(right_cell["n_valid_age"]) == 1
+    assert int(right_cell["n_left_censored"]) == 1
+    assert float(right_cell["age_mean_over_t"]) == pytest.approx(2.0 / 15.0)
+    assert float(right_cell["age_std_over_t"]) == pytest.approx(0.0)
 
     episodes = pd.read_parquet(outputs["residence_episodes"])
     assert len(episodes) == 1

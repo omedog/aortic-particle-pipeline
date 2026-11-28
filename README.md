@@ -153,7 +153,7 @@ Minimal settings override:
 }
 ```
 
-Zarr input is read with `flowtracks.io.read_zarr_trajectories` after explicit
+Zarr input is read with `flowtracks.io.read_zarr_arrays` after explicit
 subgroup preflight; the manifest hashes the consumed arrays and records the
 resolved source. Parquet and CSV use the pipeline's existing reader and retain
 supplied `source_type` labels. The stage detects all outside-to-inside ROI

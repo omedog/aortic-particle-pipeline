@@ -40,7 +40,8 @@ parallel → `washout-integration`.
 ## Existing postptv code to reuse
 
 - `flowtracks.io.trajectories` / `read_zarr_trajectories` for supported
-  standalone trajectory formats.
+  standalone trajectory formats, and `read_zarr_arrays` for lightweight
+  structured-array input.
 - `flowtracks.phasing.phase_of_frame` as a whole-frame phase cross-check; the
   new aortic clock handles fractional event times without integer truncation.
 - `flowtracks.provenance.read_runs` for read-only source provenance.
