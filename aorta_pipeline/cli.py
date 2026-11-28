@@ -14,8 +14,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="aorta-pipeline", description="Reproduce the aortic-phantom trajectory-processing results."
     )
-    parser.add_argument("stage", choices=["filter", "eulerian", "extend", "cohorts", "validate", "all"])
-    parser.add_argument("--input", type=Path, help="Raw trajectories (.zarr, .parquet, or .csv). Required for filter/all.")
+    parser.add_argument("stage", choices=["filter", "eulerian", "extend", "cohorts", "validate", "washout", "all"])
+    parser.add_argument("--input", type=Path, help="Raw trajectories (.zarr, .parquet, or .csv). Required for filter/all/washout unless --trajectory-file is given.")
     parser.add_argument("--run-dir", type=Path, default=Path("run"), help="Isolated work/results directory (default: ./run).")
     parser.add_argument("--config", type=Path, help="JSON settings override; unspecified values retain the included defaults.")
     parser.add_argument("--trajectory-file", type=Path,
@@ -28,9 +28,21 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     config = load_settings(args.config)
-    require_files(config, ("roi", "initial_chamber", "crossing_lines", "exclusion_lines"))
     run_dir = args.run_dir.resolve()
     trajectory_path = (args.trajectory_file or run_dir / "work" / "filtered" / "trajectories.parquet").resolve()
+    if args.stage == "washout":
+        require_files(config, ("roi",))
+        source = args.input or args.trajectory_file
+        if source is None:
+            raise SystemExit("--input or --trajectory-file is required for washout")
+        from .washout_integration import run_washout
+
+        outputs = run_washout(source.resolve(), run_dir, config)
+        for name, path in outputs.items():
+            print(f"washout {name}: {path}")
+        return 0
+
+    require_files(config, ("roi", "initial_chamber", "crossing_lines", "exclusion_lines"))
     if args.stage in {"filter", "all"}:
         if args.input is None:
             raise SystemExit("--input is required for filter and all")
