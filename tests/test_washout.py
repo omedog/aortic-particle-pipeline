@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
 import pytest
 
+from aorta_pipeline.cli import build_parser, main
 from aorta_pipeline.geometry import ProjectedROI
 from aorta_pipeline.washout import (
     CycleClock,
@@ -16,6 +20,7 @@ from aorta_pipeline.washout import (
     summarize_regional_age,
     summarize_residence,
 )
+from aorta_pipeline.washout_integration import run_washout
 
 
 def test_cycle_clock_scalar_and_array_phase():
@@ -416,3 +421,99 @@ def test_detect_roi_crossings_interpolates_and_flags_gaps():
     assert events["gap_exceeds_limit"].tolist() == [False, False, True]
     assert events["boundary_id"].tolist() == ["roi", "roi", "roi"]
     assert events["u"].isna().all()
+
+
+def test_washout_cli_stage_is_opt_in():
+    args = build_parser().parse_args(["washout", "--input", "run.zarr", "--run-dir", "out"])
+
+    assert args.stage == "washout"
+    assert args.input.as_posix() == "run.zarr"
+    assert args.run_dir.as_posix() == "out"
+
+
+def test_run_washout_synthetic_outputs_and_manifest(tmp_path):
+    roi_path = tmp_path / "roi.json"
+    polygon = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]]
+    roi_path.write_text(
+        json.dumps(
+            {
+                "point_rule": "all_points_inside",
+                "combine_rule": "and",
+                "xy_polygon": polygon,
+                "xz_polygon": polygon,
+                "yz_polygon": polygon,
+            }
+        ),
+        encoding="utf-8",
+    )
+    trajectory_path = tmp_path / "tracks.parquet"
+    pd.DataFrame(
+        {
+            "trajid": [1, 1, 1, 1, 2, 2, 2],
+            "time": [0, 1, 2, 3, 0, 1, 2],
+            "x": [-2.0, -0.5, 0.5, 2.0, 0.5, 1.5, 2.5],
+            "y": 0.0,
+            "z": 0.0,
+        }
+    ).to_parquet(trajectory_path, index=False)
+    config = {
+        "geometry": {"roi": str(roi_path)},
+        "washout": {
+            "frame_rate": 10.0,
+            "period_frames": 10.0,
+            "phase_zero_frame": 0.0,
+            "maximum_crossing_gap_frames": 2,
+            "phase_bins": 2,
+            "trajectory_group": "trajectories",
+            "region_name": "measured_roi",
+            "pilot_context": "CompleteTest/wp1",
+            "roi_bisection_iterations": 30,
+            "age_grid": {"cell_size_m": 1.0, "max_cells": [10, 10, 10]},
+        },
+    }
+
+    outputs = run_washout(trajectory_path, tmp_path / "run", config)
+
+    expected = {
+        "boundary_events",
+        "residence_episodes",
+        "residence_by_phase",
+        "particle_age",
+        "regional_age_summary",
+        "age_grid",
+        "age_grid_series",
+        "manifest",
+    }
+    assert expected.issubset(outputs)
+    assert all(Path(path).exists() for path in outputs.values())
+
+    episodes = pd.read_parquet(outputs["residence_episodes"])
+    assert len(episodes) == 1
+    assert not bool(episodes.iloc[0]["censored"])
+    assert episodes.iloc[0]["rt_over_t"] == pytest.approx(1.0 / 6.0)
+
+    manifest = json.loads(Path(outputs["manifest"]).read_text(encoding="utf-8"))
+    assert manifest["counts"]["n_tracks"] == 2
+    assert manifest["counts"]["n_entries"] == 1
+    assert manifest["counts"]["n_exits"] == 2
+    assert manifest["counts"]["n_left_censored_tracks"] == 1
+    assert manifest["geometry"]["boundary"] == "projected_roi"
+    assert manifest["geometry"]["inlet_plane_available"] is False
+    assert manifest["clock"]["period_frames"] == 10.0
+    assert any("1.17" in item for item in manifest["limitations"])
+
+    config_path = tmp_path / "washout.json"
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+    cli_run = tmp_path / "cli_run"
+    assert main(
+        [
+            "washout",
+            "--input",
+            str(trajectory_path),
+            "--run-dir",
+            str(cli_run),
+            "--config",
+            str(config_path),
+        ]
+    ) == 0
+    assert (cli_run / "results" / "washout" / "washout_manifest.json").exists()

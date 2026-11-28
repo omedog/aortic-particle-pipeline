@@ -115,6 +115,74 @@ and acceleration arrays are intentionally ignored: velocity is consistently
 recomputed from position. Every `(trajid,time)` pair must be unique and every
 position finite.
 
+## Opt-in washout analysis
+
+The `washout` stage computes first-exit residence time and global particle age
+normalized by cardiac period. It is opt-in and is not included in `all`.
+Flowtracks (`postptv`) must be importable for Zarr input and VTK age-grid
+export; for a sibling checkout, set `PYTHONPATH=../postptv`.
+
+```bash
+PYTHONPATH=../postptv python run_pipeline.py washout \
+  --input /path/to/run.zarr \
+  --run-dir /path/to/washout_run \
+  --config /path/to/washout.json
+```
+
+Minimal settings override:
+
+```json
+{
+  "geometry": {
+    "roi": "/absolute/path/to/measured_roi.json"
+  },
+  "washout": {
+    "frame_rate": 5000.0,
+    "period_frames": 4286.0,
+    "phase_zero_frame": 1.0,
+    "maximum_crossing_gap_frames": 2,
+    "phase_bins": 24,
+    "trajectory_group": "trajectories",
+    "region_name": "measured_roi",
+    "roi_bisection_iterations": 30,
+    "age_grid": {
+      "cell_size_m": 0.002,
+      "max_cells": [80, 80, 60]
+    }
+  }
+}
+```
+
+Zarr input is read with `flowtracks.io.read_zarr_trajectories`; Parquet and CSV
+use the pipeline's existing reader. The stage detects outside-to-inside ROI
+entries and inside-to-outside exits, preserving fractional event times and
+flagging long trajectory gaps.
+
+Outputs under `RUN_DIR/results/washout/`:
+
+- `boundary_events.parquet`
+- `residence_episodes.parquet`
+- `residence_by_phase.csv`
+- `particle_age.zarr`
+- `regional_age_summary.csv`
+- `age_grid.zarr`
+- `age_grid_vtk/age_series.pvd`
+- `washout_manifest.json`
+
+Residence time is the first exit after each observed entry. Regional age is
+global time since the most recent domain entry, normalized by `T`; it is not
+reset when particles move between subregions. Particles already inside when
+recording starts are flagged as left-censored and are not assigned age zero.
+Tracks that end inside the ROI are right-censored rather than treated as
+exits.
+
+The current `CompleteTest/wp1` pilot uses the measured ROI boundary and
+acquisition frame 1 as phase zero. It has no validated 2-D inlet plane, so it
+does not produce inlet-position-stratified RT. At 5,000 fps and 70 bpm it spans
+about 1.17 periods, so it is a one-cycle software/data pilot, not a 3–5-cycle
+transport validation. Repeating one measured cycle is not used for the primary
+analysis.
+
 ## Processing stages
 
 ### 1. Filtration

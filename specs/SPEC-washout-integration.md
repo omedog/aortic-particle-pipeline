@@ -48,7 +48,8 @@ aorta-pipeline washout --input TRAJECTORIES --run-dir RUN_DIR --config CONFIG
 
 ## Project structure
 
-- `aorta_pipeline/washout.py` — clock, plane/event logic, RT/age metrics, ROI adapter, and outputs.
+- `aorta_pipeline/washout.py` — clock, plane/event logic, RT/age metrics, and ROI adapter.
+- `aorta_pipeline/washout_integration.py` — stage orchestration, outputs, age grid, and manifest.
 - `aorta_pipeline/cli.py` — new stage.
 - `settings/default.json` — disabled-by-default washout settings.
 - `tests/test_washout.py` — synthetic ROI/CLI tests.
@@ -71,7 +72,7 @@ python -m pytest tests/test_washout.py -q -p no:cacheprovider
 ```
 
 Full-suite and lint commands are the same pattern without the focused test
-path, plus `ruff check aorta_pipeline/washout.py tests/test_washout.py`.
+path, plus `ruff check aorta_pipeline/washout.py aorta_pipeline/washout_integration.py aorta_pipeline/cli.py tests/test_washout.py`.
 
 ## Testing strategy
 

@@ -36,18 +36,18 @@ It is explicitly a one-cycle pilot, not a 3–5-cycle validation.
 ### Checkpoint: Aortic core
 - [x] Aortic focused tests pass.
 - [x] Ruff passes for changed files.
-- [ ] Existing `postptv` helpers are reused where appropriate.
+- [x] Existing `postptv` helpers are reused where appropriate.
 - [ ] Review API before ROI/pipeline integration.
 
 ### Phase 3: Aortic integration
 - [x] Task 7: Add RunStore/ROI input adapter and vectorized ROI events.
-- [ ] Task 8: Add outputs, manifest, and opt-in CLI/config wiring.
-- [ ] Task 9: Add synthetic integration tests and documentation.
+- [x] Task 8: Add outputs, manifest, and opt-in CLI/config wiring.
+- [x] Task 9: Add synthetic integration tests and documentation.
 
 ### Checkpoint: Integration
-- [ ] Aortic focused and full tests pass.
-- [ ] Cross-repo integration test passes with local `postptv`.
-- [ ] Ruff passes for changed files.
+- [x] Aortic focused and full tests pass.
+- [x] Cross-repo integration test passes with local `postptv`.
+- [x] Ruff passes for changed files.
 
 ### Phase 4: wp1 pilot
 - [ ] Task 10: Run the one-cycle pilot in a separate output directory.

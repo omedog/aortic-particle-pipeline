@@ -23,7 +23,7 @@
 
 - [x] Aortic focused tests pass.
 - [x] Changed files pass Ruff.
-- [ ] Existing `postptv` helpers are reused where appropriate.
+- [x] Existing `postptv` helpers are reused where appropriate.
 - [ ] Human reviews the aortic washout API.
 
 ## Phase 3: Aortic integration
@@ -32,19 +32,19 @@
   - Acceptance: reads main RunStore arrays; detects interpolated ROI entry/exit; flags gaps.
   - Verify: synthetic integration tests.
   - Files: `aortic-particle-pipeline/aorta_pipeline/washout.py`, `tests/test_washout.py`.
-- [ ] Task 8: Add outputs, manifest, and opt-in CLI/config wiring.
+- [x] Task 8: Add outputs, manifest, and opt-in CLI/config wiring.
   - Acceptance: `washout` stage writes all specified products and provenance.
   - Verify: CLI smoke test and focused tests.
   - Files: `aorta_pipeline/washout.py`, `cli.py`, `settings/default.json`, `README.md`.
-- [ ] Task 9: Add synthetic integration tests and documentation.
+- [x] Task 9: Add synthetic integration tests and documentation.
   - Acceptance: exact synthetic RT/age, censoring QC, documented limitations.
   - Verify: full aortic suite with local postptv and Ruff.
 
 ## Checkpoint: Integration
 
-- [ ] Full aortic suite passes with local `postptv`.
-- [ ] Cross-repo smoke test passes.
-- [ ] Changed files pass Ruff.
+- [x] Full aortic suite passes with local `postptv`.
+- [x] Cross-repo smoke test passes.
+- [x] Changed files pass Ruff.
 
 ## Phase 4: wp1 pilot
 

@@ -75,6 +75,21 @@
     "maximum_duration_frames": 1200,
     "random_seed": 0
   },
+  "washout": {
+    "frame_rate": null,
+    "period_frames": null,
+    "phase_zero_frame": 1.0,
+    "maximum_crossing_gap_frames": 2,
+    "phase_bins": 24,
+    "trajectory_group": "trajectories",
+    "region_name": "measured_roi",
+    "pilot_context": null,
+    "roi_bisection_iterations": 30,
+    "age_grid": {
+      "cell_size_m": 0.002,
+      "max_cells": [80, 80, 60]
+    }
+  },
   "geometry": {
     "roi": "geometry/roi.json",
     "initial_chamber": "geometry/initial_chamber.json",
