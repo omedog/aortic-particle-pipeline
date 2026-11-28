@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
+import pandas as pd
 
 
 def _scalar_or_array(value: np.ndarray, original: Any):
@@ -126,4 +127,129 @@ class Plane:
         return relative @ self.e1, relative @ self.e2
 
 
-__all__ = ["CycleClock", "Plane"]
+_EVENT_COLUMNS = [
+    "trajid",
+    "boundary_id",
+    "direction",
+    "time",
+    "x",
+    "y",
+    "z",
+    "u",
+    "v",
+    "cycle",
+    "phase",
+    "source_type",
+    "track_last_time",
+    "segment_start",
+    "segment_end",
+    "exact_plane",
+]
+
+
+def _empty_events() -> pd.DataFrame:
+    return pd.DataFrame({name: pd.Series(dtype="float64") for name in _EVENT_COLUMNS})
+
+
+def detect_crossings(
+    trajid,
+    time,
+    pos,
+    plane: Plane,
+    clock: CycleClock | None = None,
+    source_type=None,
+) -> pd.DataFrame:
+    """Detect directed plane crossings along grouped trajectory samples.
+
+    Rows must be contiguous by trajectory and strictly increasing in time
+    within each trajectory. The plane normal points into the domain, so a
+    negative-to-positive signed-distance change is an entry.
+    """
+    ids = np.asarray(trajid)
+    times = np.asarray(time, dtype=float)
+    positions = np.asarray(pos, dtype=float)
+    if ids.ndim != 1 or times.ndim != 1 or positions.ndim != 2:
+        raise ValueError("trajid/time must be 1-D and pos must be (N, 3)")
+    n = len(ids)
+    if len(times) != n or positions.shape != (n, 3):
+        raise ValueError("trajid, time, and pos must have matching lengths")
+    if not np.isfinite(times).all() or not np.isfinite(positions).all():
+        raise ValueError("time and positions must be finite")
+    if n == 0:
+        return _empty_events()
+
+    same_track = ids[1:] == ids[:-1]
+    if np.any(same_track & (times[1:] <= times[:-1])):
+        raise ValueError("time must be strictly increasing within each trajectory")
+    starts = np.r_[0, np.flatnonzero(~same_track) + 1]
+    ends = np.r_[starts[1:], n]
+    if len(starts) != len(np.unique(ids)):
+        raise ValueError("each trajectory id must occupy one contiguous block")
+
+    if source_type is None:
+        sources = np.full(n, "measured", dtype=object)
+    elif isinstance(source_type, str):
+        sources = np.full(n, source_type, dtype=object)
+    else:
+        sources = np.asarray(source_type, dtype=object)
+        if sources.ndim != 1 or len(sources) != n:
+            raise ValueError("source_type must be scalar or aligned with the samples")
+
+    distances = plane.signed_distance(positions)
+    filled_sign = np.zeros(n, dtype=np.int8)
+    track_last_time = np.empty(n, dtype=float)
+    for start, end in zip(starts, ends):
+        signs = np.sign(distances[start:end]).astype(np.int8)
+        local = np.arange(end - start)
+        previous = np.maximum.accumulate(np.where(signs != 0, local, -1))
+        valid = previous >= 0
+        filled_sign[start:end][valid] = signs[previous[valid]]
+        track_last_time[start:end] = times[end - 1]
+
+    pair_mask = same_track & (filled_sign[:-1] != 0) & (filled_sign[1:] != 0)
+    pair_mask &= filled_sign[:-1] != filled_sign[1:]
+    left = np.flatnonzero(pair_mask)
+    if len(left) == 0:
+        return _empty_events()
+    right = left + 1
+
+    d0 = distances[left]
+    d1 = distances[right]
+    alpha = np.clip(d0 / (d0 - d1), 0.0, 1.0)
+    event_time = times[left] + alpha * (times[right] - times[left])
+    event_pos = positions[left] + alpha[:, None] * (positions[right] - positions[left])
+    u, v = plane.project(event_pos)
+    direction = np.where(filled_sign[left] < 0, "entry", "exit")
+    event_source = np.where(sources[left] == sources[right], sources[left], "mixed")
+    exact_plane = np.isclose(d0, 0.0, atol=1e-12) | np.isclose(d1, 0.0, atol=1e-12)
+
+    if clock is None:
+        cycle = np.full(len(left), -1, dtype=np.int64)
+        phase = np.full(len(left), np.nan, dtype=float)
+    else:
+        cycle = np.asarray(clock.cycle_index(event_time), dtype=np.int64)
+        phase = np.asarray(clock.phase(event_time), dtype=float)
+
+    return pd.DataFrame(
+        {
+            "trajid": ids[left],
+            "boundary_id": plane.name,
+            "direction": direction,
+            "time": event_time,
+            "x": event_pos[:, 0],
+            "y": event_pos[:, 1],
+            "z": event_pos[:, 2],
+            "u": u,
+            "v": v,
+            "cycle": cycle,
+            "phase": phase,
+            "source_type": event_source,
+            "track_last_time": track_last_time[left],
+            "segment_start": left,
+            "segment_end": right,
+            "exact_plane": exact_plane,
+        }
+    )
+
+
+__all__ = ["CycleClock", "Plane", "detect_crossings"]

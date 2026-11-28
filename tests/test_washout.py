@@ -3,7 +3,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from aorta_pipeline.washout import CycleClock, Plane
+from aorta_pipeline.washout import CycleClock, Plane, detect_crossings
 
 
 def test_cycle_clock_scalar_and_array_phase():
@@ -69,3 +69,108 @@ def test_plane_rejects_zero_or_nonorthogonal_basis():
             normal=np.array([1.0, 0.0, 0.0]),
             e1=np.array([1.0, 0.0, 0.0]),
         )
+
+
+def test_detect_crossings_interpolates_entry_and_exit():
+    plane = Plane(name="valve", center=np.zeros(3), normal=np.array([1.0, 0.0, 0.0]))
+    clock = CycleClock(period_frames=10.0, phase_zero_frame=0.0)
+    trajid = np.array([1, 1, 1, 2, 2, 2])
+    time = np.array([0.0, 1.0, 2.0, 0.0, 1.0, 2.0])
+    pos = np.array(
+        [
+            [-1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [2.0, 0.0, 0.0],
+            [2.0, 0.0, 0.0],
+            [-2.0, 0.0, 0.0],
+            [-3.0, 0.0, 0.0],
+        ]
+    )
+
+    events = detect_crossings(trajid, time, pos, plane, clock=clock)
+
+    assert events["direction"].tolist() == ["entry", "exit"]
+    np.testing.assert_allclose(events["time"], [0.5, 0.5])
+    np.testing.assert_allclose(events["x"], [0.0, 0.0])
+    np.testing.assert_allclose(events["phase"], [0.05, 0.05])
+    np.testing.assert_array_equal(events["cycle"], [0, 0])
+    assert events["boundary_id"].tolist() == ["valve", "valve"]
+
+
+def test_detect_crossings_handles_multiple_crossings_and_exact_plane_hit():
+    plane = Plane(name="boundary", center=np.zeros(3), normal=np.array([1.0, 0.0, 0.0]))
+    trajid = np.ones(4, dtype=int)
+    time = np.arange(4.0)
+    pos = np.array([[-1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
+
+    events = detect_crossings(trajid, time, pos, plane)
+
+    assert events["direction"].tolist() == ["entry", "exit", "entry"]
+    np.testing.assert_allclose(events["time"], [0.5, 1.5, 2.5])
+
+
+def test_detect_crossings_ignores_tangency_and_track_boundaries():
+    plane = Plane(name="boundary", center=np.zeros(3), normal=np.array([1.0, 0.0, 0.0]))
+    trajid = np.array([1, 1, 1, 2, 2])
+    time = np.array([0.0, 1.0, 2.0, 0.0, 1.0])
+    pos = np.array(
+        [
+            [-1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [-1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [2.0, 0.0, 0.0],
+        ]
+    )
+
+    events = detect_crossings(trajid, time, pos, plane)
+
+    assert events.empty
+    assert {"trajid", "direction", "time", "x", "y", "z"}.issubset(events.columns)
+
+
+def test_detect_crossings_zero_run_counted_once_and_flagged():
+    plane = Plane(name="boundary", center=np.zeros(3), normal=np.array([1.0, 0.0, 0.0]))
+    trajid = np.ones(4, dtype=int)
+    time = np.arange(4.0)
+    pos = np.array([[-1.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
+
+    events = detect_crossings(trajid, time, pos, plane)
+
+    assert len(events) == 1
+    assert events.iloc[0]["direction"] == "entry"
+    assert bool(events.iloc[0]["exact_plane"])
+    assert 1.0 <= events.iloc[0]["time"] <= 2.0
+
+
+def test_detect_crossings_preserves_source_provenance_and_last_time():
+    plane = Plane(name="boundary", center=np.zeros(3), normal=np.array([1.0, 0.0, 0.0]))
+    trajid = np.array([1, 1, 1])
+    time = np.array([0.0, 1.0, 2.0])
+    pos = np.array([[-1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]])
+
+    events = detect_crossings(
+        trajid,
+        time,
+        pos,
+        plane,
+        source_type=np.array(["measured", "virtual_lagrangian", "virtual_lagrangian"]),
+    )
+
+    assert events.iloc[0]["source_type"] == "mixed"
+    assert events.iloc[0]["track_last_time"] == 2.0
+
+
+@pytest.mark.parametrize(
+    ("trajid", "time", "pos"),
+    [
+        (np.array([1, 1]), np.array([0.0, 0.0]), np.zeros((2, 3))),
+        (np.array([1, 1]), np.array([1.0, 0.0]), np.zeros((2, 3))),
+        (np.array([1, 2, 1]), np.array([0.0, 0.0, 1.0]), np.zeros((3, 3))),
+        (np.array([1, 1]), np.array([0.0, 1.0]), np.array([[0.0, 0.0, 0.0], [np.nan, 0.0, 0.0]])),
+    ],
+)
+def test_detect_crossings_rejects_invalid_trajectory_tables(trajid, time, pos):
+    plane = Plane(name="boundary", center=np.zeros(3), normal=np.array([1.0, 0.0, 0.0]))
+    with pytest.raises(ValueError):
+        detect_crossings(trajid, time, pos, plane)

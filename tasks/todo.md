@@ -6,7 +6,7 @@
   - Acceptance: exact phase/cycle/normalization; validated plane basis.
   - Verify: `PYTHONPATH=../postptv uv run --no-project --with pytest --with numpy --with pandas --with scipy --with pyarrow --with pyvista --with zarr python -m pytest tests/test_washout.py -q -p no:cacheprovider`.
   - Files: `aortic-particle-pipeline/aorta_pipeline/washout.py`, `tests/test_washout.py`.
-- [ ] Task 4: Implement directed crossing-event extraction with focused tests.
+- [x] Task 4: Implement directed crossing-event extraction with focused tests.
   - Acceptance: interpolated 3D events, direction, provenance, no tangent false positives.
   - Verify: focused tests and Ruff.
   - Files: `aortic-particle-pipeline/aorta_pipeline/washout.py`, `tests/test_washout.py`.
